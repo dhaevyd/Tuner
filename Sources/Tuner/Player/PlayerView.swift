@@ -134,13 +134,23 @@ struct PlayerStageView: View {
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.8))
                     .multilineTextAlignment(.center)
-                    .frame(maxWidth: 380)
+                    .frame(maxWidth: 420)
+                if let detail = engine.lastErrorDetail, !detail.isEmpty {
+                    Text(detail)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.75))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                        .frame(maxWidth: 460)
+                }
                 if item.isLikelyUnsupportedByAVPlayer {
                     Text("Raw MPEG-TS/MKV streams play best in an external player (IINA, VLC, or mpv), or switch Xtream format to HLS (.m3u8) in Settings.")
                         .font(.caption2)
                         .foregroundStyle(.white.opacity(0.65))
                         .multilineTextAlignment(.center)
-                        .frame(maxWidth: 400)
+                        .frame(maxWidth: 420)
                 }
                 HStack(spacing: 10) {
                     Button {
@@ -156,6 +166,15 @@ struct PlayerStageView: View {
                         Label("Open in External Player", systemImage: "arrow.up.right.square")
                     }
                     .buttonStyle(.bordered)
+
+                    if item.isLive && item.streamURL.path.lowercased().hasSuffix(".m3u8") {
+                        Button {
+                            state.openAsMPEGTSInExternalPlayer(item)
+                        } label: {
+                            Label("Try .ts Externally", systemImage: "film.stack")
+                        }
+                        .buttonStyle(.bordered)
+                    }
                 }
             }
             .padding(22)
@@ -449,6 +468,7 @@ struct PlayerStageView: View {
             if let ext = engine.currentItem?.containerExtension {
                 statRow("Container", ext.uppercased())
             }
+            statRow("User-Agent", engine.activeUserAgentLabel)
         }
         .padding(14)
         .frame(width: 260)

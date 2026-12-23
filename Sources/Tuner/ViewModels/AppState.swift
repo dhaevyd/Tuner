@@ -548,12 +548,55 @@ final class AppState {
     }
 
     func openInExternalPlayer(_ item: PlayableItem) {
-        switch ExternalPlayerLauncher.open(item: item, preferred: settings.preferredExternalPlayer) {
+        let sanitized = item.userAgent == "Tuner/1.0 (macOS)"
+            ? PlayableItem(
+                id: item.id,
+                accountID: item.accountID,
+                title: item.title,
+                subtitle: item.subtitle,
+                streamURL: item.streamURL,
+                artworkURL: item.artworkURL,
+                kind: item.kind,
+                userAgent: "VLC/3.0.21 LibVLC/3.0.21",
+                containerExtension: item.containerExtension,
+                liveStreamID: item.liveStreamID,
+                liveChannel: item.liveChannel
+            )
+            : item
+        switch ExternalPlayerLauncher.open(item: sanitized, preferred: settings.preferredExternalPlayer) {
         case .success(let player):
             bannerMessage = "Opened in \(player.displayName)."
         case .failure(let error):
             errorMessage = error.localizedDescription
         }
+    }
+
+    func openAsMPEGTSInExternalPlayer(_ item: PlayableItem) {
+        let raw = item.streamURL.absoluteString
+        let tsString: String
+        if raw.lowercased().hasSuffix(".m3u8") {
+            tsString = String(raw.dropLast(5)) + ".ts"
+        } else {
+            tsString = raw.replacingOccurrences(of: ".m3u8?", with: ".ts?")
+        }
+        guard let tsURL = URL(string: tsString) else {
+            openInExternalPlayer(item)
+            return
+        }
+        let tsItem = PlayableItem(
+            id: item.id,
+            accountID: item.accountID,
+            title: item.title,
+            subtitle: item.subtitle,
+            streamURL: tsURL,
+            artworkURL: item.artworkURL,
+            kind: item.kind,
+            userAgent: "VLC/3.0.21 LibVLC/3.0.21",
+            containerExtension: "ts",
+            liveStreamID: item.liveStreamID,
+            liveChannel: item.liveChannel
+        )
+        openInExternalPlayer(tsItem)
     }
 
     func toggleMiniPlayer() {

@@ -3,7 +3,8 @@ import TunerCore
 
 struct AppSettings: Codable, Sendable, Equatable {
     var defaultStreamFormat: XtreamStreamFormat = .m3u8
-    var defaultUserAgent: String = "Tuner/1.0 (macOS)"
+    /// Empty string uses AVPlayer's native User-Agent (avoids 403 blocks on strict panels/WAFs).
+    var defaultUserAgent: String = ""
     var preferredExternalPlayer: ExternalPlayer = .auto
     var autoRefreshEPGHours: Int = 12
     var autoFallbackToExternalPlayer: Bool = false
@@ -80,7 +81,12 @@ final class PersistenceStore {
     }
 
     func loadSettings() -> AppSettings {
-        read(AppSettings.self, from: settingsURL) ?? AppSettings()
+        var loaded = read(AppSettings.self, from: settingsURL) ?? AppSettings()
+        if loaded.defaultUserAgent == "Tuner/1.0 (macOS)" {
+            loaded.defaultUserAgent = ""
+            saveSettings(loaded)
+        }
+        return loaded
     }
 
     func saveSettings(_ settings: AppSettings) {

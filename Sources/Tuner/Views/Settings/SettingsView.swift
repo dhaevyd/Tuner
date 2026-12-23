@@ -25,8 +25,27 @@ struct SettingsView: View {
                     text: Binding(
                         get: { state.settings.defaultUserAgent },
                         set: { value in state.updateSettings { $0.defaultUserAgent = value } }
-                    )
+                    ),
+                    prompt: Text("Blank = Native AVPlayer")
                 )
+
+                HStack(spacing: 6) {
+                    Text("Presets:")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    ForEach([
+                        ("Native", ""),
+                        ("IPTVSmarters", "IPTVSmartersPro"),
+                        ("VLC", "VLC/3.0.21 LibVLC/3.0.21"),
+                        ("okhttp", "okhttp/4.9.3")
+                    ], id: \.0) { label, value in
+                        Button(label) {
+                            state.updateSettings { $0.defaultUserAgent = value }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
 
                 Toggle(
                     "Show channel numbers",

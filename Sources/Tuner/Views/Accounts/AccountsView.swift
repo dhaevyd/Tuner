@@ -181,7 +181,7 @@ struct AddAccountSheet: View {
                         Text(format.displayName).tag(format)
                     }
                 }
-                TextField("Custom User-Agent (optional)", text: $userAgent, prompt: Text("Tuner/1.0 (macOS)"))
+                TextField("Custom User-Agent (optional)", text: $userAgent, prompt: Text("Blank = Native AVPlayer"))
             }
             .formStyle(.grouped)
 

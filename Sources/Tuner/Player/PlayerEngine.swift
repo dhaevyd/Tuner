@@ -83,6 +83,8 @@ final class PlayerEngine {
     var selectedSubtitleTrackID: String?
     var diagnostics = StreamDiagnostics()
     var showExternalFallbackSuggestion = false
+    var lastErrorDetail: String?
+    var activeUserAgentLabel: String = "Native AVPlayer"
 
     var onProgressUpdate: ((PlayableItem, TimeInterval, TimeInterval) -> Void)?
     var onPlaybackEnded: ((PlayableItem) -> Void)?
@@ -97,6 +99,9 @@ final class PlayerEngine {
     private var lastReportedSaveTime: Date = .distantPast
     private var retryCount = 0
     private let maxRetries = 2
+    private var uaCandidates: [String?] = [nil]
+    private var uaAttemptIndex = 0
+    private var probeTask: Task<Void, Never>?
 
     init() {
         player.automaticallyWaitsToMinimizeStalling = true
@@ -121,12 +126,16 @@ final class PlayerEngine {
 
     func play(item: PlayableItem, resumeAt seconds: TimeInterval? = nil) {
         retryCount = 0
+        uaCandidates = buildUserAgentCandidates(for: item)
+        uaAttemptIndex = 0
         startPlayback(item: item, resumeAt: seconds)
     }
 
     func reload() {
         guard let item = currentItem else { return }
         retryCount = 0
+        uaCandidates = buildUserAgentCandidates(for: item)
+        uaAttemptIndex = 0
         startPlayback(item: item, resumeAt: item.isLive ? nil : currentTime)
     }
 
@@ -134,6 +143,7 @@ final class PlayerEngine {
         reportProgressIfNeeded(force: true)
         cleanupItemObservers()
         diagnosticsTask?.cancel()
+        probeTask?.cancel()
         player.pause()
         player.replaceCurrentItem(with: nil)
         currentItem = nil
@@ -147,6 +157,7 @@ final class PlayerEngine {
         selectedSubtitleTrackID = nil
         diagnostics = StreamDiagnostics()
         showExternalFallbackSuggestion = false
+        lastErrorDetail = nil
     }
 
     func togglePlayPause() {
@@ -201,6 +212,11 @@ final class PlayerEngine {
     private func startPlayback(item: PlayableItem, resumeAt seconds: TimeInterval?) {
         reportProgressIfNeeded(force: true)
         cleanupItemObservers()
+        probeTask?.cancel()
+
+        // Release the previous stream immediately so single-connection Xtream panels don't return 403.
+        player.pause()
+        player.replaceCurrentItem(with: nil)
 
         currentItem = item
         status = .loading
@@ -213,10 +229,19 @@ final class PlayerEngine {
         selectedSubtitleTrackID = nil
         diagnostics = StreamDiagnostics(uri: item.streamURL.absoluteString)
         showExternalFallbackSuggestion = item.isLikelyUnsupportedByAVPlayer
+        lastErrorDetail = nil
+
+        let chosenUA = uaAttemptIndex < uaCandidates.count ? uaCandidates[uaAttemptIndex] : nil
+        activeUserAgentLabel = chosenUA ?? "Native AVPlayer"
 
         var options: [String: Any] = [:]
-        if !item.httpHeaders.isEmpty {
-            options["AVURLAssetHTTPHeaderFieldsKey"] = item.httpHeaders
+        var headers = item.httpHeaders
+        headers.removeValue(forKey: "User-Agent")
+        if let chosenUA, !chosenUA.isEmpty {
+            headers["User-Agent"] = chosenUA
+        }
+        if !headers.isEmpty {
+            options["AVURLAssetHTTPHeaderFieldsKey"] = headers
         }
 
         let asset = AVURLAsset(url: item.streamURL, options: options)
@@ -225,10 +250,19 @@ final class PlayerEngine {
 
         statusObservation = playerItem.observe(\.status, options: [.new, .initial]) { [weak self] observed, _ in
             let itemStatus = observed.status
-            let errorMessage = observed.error?.localizedDescription
+            let error = observed.error as NSError?
+            let logComment = observed.errorLog()?.events.last?.errorComment
+            let logStatus = observed.errorLog()?.events.last?.errorStatusCode
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.handleItemStatus(itemStatus, errorMessage: errorMessage, resumeAt: seconds, item: item)
+                self.handleItemStatus(
+                    itemStatus,
+                    error: error,
+                    logStatus: logStatus,
+                    logComment: logComment,
+                    resumeAt: seconds,
+                    item: item
+                )
             }
         }
 
@@ -240,7 +274,7 @@ final class PlayerEngine {
             Task { @MainActor [weak self] in
                 guard let self, let finished = self.currentItem else { return }
                 if finished.isLive {
-                    self.attemptRetryOrFail(message: "Live stream ended unexpectedly.")
+                    self.attemptRetryOrFail(message: "Live stream ended unexpectedly.", isPermissionError: false, resumeAt: nil)
                 } else {
                     self.status = .paused
                     self.onPlaybackEnded?(finished)
@@ -255,12 +289,15 @@ final class PlayerEngine {
 
     private func handleItemStatus(
         _ itemStatus: AVPlayerItem.Status,
-        errorMessage: String?,
+        error: NSError?,
+        logStatus: Int?,
+        logComment: String?,
         resumeAt: TimeInterval?,
         item: PlayableItem
     ) {
         switch itemStatus {
         case .readyToPlay:
+            lastErrorDetail = nil
             if let playerItem = player.currentItem {
                 let dur = playerItem.duration.seconds
                 if dur.isFinite && dur > 0 {
@@ -282,8 +319,18 @@ final class PlayerEngine {
             }
 
         case .failed:
-            let msg = errorMessage ?? "Unable to play this stream with AVPlayer."
-            attemptRetryOrFail(message: msg)
+            let msg = error?.localizedDescription ?? "Unable to play this stream with AVPlayer."
+            let underlying = error?.userInfo[NSUnderlyingErrorKey] as? NSError
+            let isPerm = (error?.code == NSURLErrorNoPermissionsToReadFile)
+                || (underlying?.code == NSURLErrorNoPermissionsToReadFile)
+                || (logStatus == 403 || logStatus == 401)
+                || msg.lowercased().contains("permission")
+            if let logStatus, logStatus != 0 {
+                lastErrorDetail = "HTTP \(logStatus)\(logComment.map { " · \($0)" } ?? "") (UA: \(activeUserAgentLabel))"
+            } else if let err = error {
+                lastErrorDetail = "\(err.domain) (\(err.code)) · UA: \(activeUserAgentLabel)"
+            }
+            attemptRetryOrFail(message: msg, isPermissionError: isPerm, resumeAt: resumeAt)
 
         case .unknown:
             status = .loading
@@ -293,12 +340,27 @@ final class PlayerEngine {
         }
     }
 
-    private func attemptRetryOrFail(message: String) {
+    private func attemptRetryOrFail(message: String, isPermissionError: Bool, resumeAt: TimeInterval?) {
         guard let item = currentItem else {
             status = .failed(message)
             return
         }
-        if item.isLive && retryCount < maxRetries && !item.isLikelyUnsupportedByAVPlayer {
+
+        // On 403 / permission errors, automatically cycle through common IPTV User-Agents before giving up.
+        if isPermissionError && uaAttemptIndex + 1 < uaCandidates.count {
+            uaAttemptIndex += 1
+            let nextUA = uaCandidates[uaAttemptIndex] ?? "Native AVPlayer"
+            status = .buffering
+            lastErrorDetail = "Permission denied with \(activeUserAgentLabel) — trying \(nextUA)…"
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                guard let self, self.currentItem?.id == item.id else { return }
+                self.startPlayback(item: item, resumeAt: resumeAt)
+            }
+            return
+        }
+
+        if item.isLive && !isPermissionError && retryCount < maxRetries && !item.isLikelyUnsupportedByAVPlayer {
             retryCount += 1
             status = .buffering
             let delaySeconds = UInt64(retryCount) * 1_500_000_000
@@ -310,6 +372,84 @@ final class PlayerEngine {
         } else {
             showExternalFallbackSuggestion = true
             status = .failed(message)
+            runFailureProbe(for: item, userAgent: uaAttemptIndex < uaCandidates.count ? uaCandidates[uaAttemptIndex] : nil)
+        }
+    }
+
+    private func buildUserAgentCandidates(for item: PlayableItem) -> [String?] {
+        var result: [String?] = []
+        let cleanedItemUA = item.userAgent?.nilIfBlank
+        if let ua = cleanedItemUA, ua != "Tuner/1.0 (macOS)" {
+            result.append(ua)
+        }
+        let defaults: [String?] = [
+            nil,
+            "IPTVSmartersPro",
+            "VLC/3.0.21 LibVLC/3.0.21",
+            "okhttp/4.9.3"
+        ]
+        for candidate in defaults {
+            if !result.contains(where: { $0 == candidate }) {
+                result.append(candidate)
+            }
+        }
+        return result
+    }
+
+    private func runFailureProbe(for item: PlayableItem, userAgent: String?) {
+        probeTask?.cancel()
+        let url = item.streamURL
+        let uaLabel = userAgent ?? "Native AVPlayer"
+        probeTask = Task { @MainActor [weak self] in
+            let detail = await Self.probeHTTPStatus(url: url, userAgent: userAgent, uaLabel: uaLabel)
+            guard let self, !Task.isCancelled, self.currentItem?.id == item.id else { return }
+            if let detail {
+                self.lastErrorDetail = detail
+            }
+        }
+    }
+
+    private nonisolated static func probeHTTPStatus(url: URL, userAgent: String?, uaLabel: String) async -> String? {
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 5
+        request.setValue("bytes=0-255", forHTTPHeaderField: "Range")
+        if let userAgent, !userAgent.isEmpty {
+            request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 5
+        config.timeoutIntervalForResource = 5
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        do {
+            let (bytes, response) = try await session.bytes(for: request)
+            defer { bytes.task.cancel() }
+            guard let http = response as? HTTPURLResponse else { return nil }
+            let server = http.value(forHTTPHeaderField: "Server").map { " · Server: \($0)" } ?? ""
+            let contentType = http.value(forHTTPHeaderField: "Content-Type").map { " · \($0.split(separator: ";").first ?? "")" } ?? ""
+            let hint: String
+            switch http.statusCode {
+            case 401:
+                hint = " — Credentials rejected."
+            case 403:
+                hint = " — Server denied access (IP/geo lock, blocked User-Agent, HLS disabled, or active connection limit)."
+            case 404:
+                hint = " — Stream endpoint not found (try .ts format)."
+            case 458:
+                hint = " — Provider reports max connections reached."
+            case 502, 503, 504:
+                hint = " — Provider upstream offline."
+            case 520...526:
+                hint = " — Cloudflare/origin error."
+            default:
+                hint = ""
+            }
+            return "HTTP \(http.statusCode)\(server)\(contentType) · UA: \(uaLabel)\(hint)"
+        } catch {
+            return nil
         }
     }
 
