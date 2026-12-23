@@ -285,7 +285,7 @@ final class PlayerEngine {
     func selectAudioTrack(_ track: MediaTrackOption) {
         if activeBackend == .vlc {
             if let idx = track.vlcTrackIndex {
-                vlcPlayer.selectTrackAtIndex(idx, type: .audio)
+                vlcPlayer.selectTrack(at: idx, type: .audio)
                 selectedAudioTrackID = track.id
             }
         } else {
@@ -298,7 +298,7 @@ final class PlayerEngine {
     func selectSubtitleTrack(_ track: MediaTrackOption) {
         if activeBackend == .vlc {
             if let idx = track.vlcTrackIndex {
-                vlcPlayer.selectTrackAtIndex(idx, type: .text)
+                vlcPlayer.selectTrack(at: idx, type: .text)
             } else {
                 for t in vlcPlayer.textTracks {
                     t.isSelected = false
@@ -660,7 +660,7 @@ final class PlayerEngine {
         }
     }
 
-    static func redactedURLString(_ url: URL) -> String {
+    nonisolated static func redactedURLString(_ url: URL) -> String {
         let host = url.host ?? ""
         let port = url.port.map { ":\($0)" } ?? ""
         let parts = url.path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
