@@ -101,6 +101,7 @@ final class AppState {
         self.history = store.loadHistory()
         self.activeAccountID = accounts.first(where: { $0.isEnabled })?.id ?? accounts.first?.id
 
+        playerEngine.preferredBackend = settings.playbackBackend
         playerEngine.onProgressUpdate = { [weak self] item, position, duration in
             self?.recordProgress(for: item, position: position, duration: duration)
         }
@@ -482,7 +483,7 @@ final class AppState {
             openInExternalPlayer(item)
             return
         }
-        playerEngine.play(item: item)
+        playerEngine.play(item: item, backend: settings.playbackBackend)
         recordHistory(for: item)
         Task { _ = await loadShortEPG(for: channel) }
     }
@@ -521,7 +522,7 @@ final class AppState {
             liveChannel: channel
         )
         selectedSection = .liveTV
-        playerEngine.play(item: item)
+        playerEngine.play(item: item, backend: settings.playbackBackend)
         recordHistory(for: item)
     }
 
@@ -531,7 +532,7 @@ final class AppState {
             return
         }
         let resumePos = resume ? historyEntry(for: item.id).flatMap { $0.canResume ? $0.playbackPosition : nil } : nil
-        playerEngine.play(item: item, resumeAt: resumePos)
+        playerEngine.play(item: item, backend: settings.playbackBackend, resumeAt: resumePos)
         recordHistory(for: item)
     }
 
@@ -635,6 +636,7 @@ final class AppState {
 
     func updateSettings(_ mutate: (inout AppSettings) -> Void) {
         mutate(&settings)
+        playerEngine.preferredBackend = settings.playbackBackend
         store.saveSettings(settings)
     }
 

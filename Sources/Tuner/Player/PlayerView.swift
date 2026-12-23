@@ -2,6 +2,29 @@ import AppKit
 import AVFoundation
 import SwiftUI
 import TunerCore
+import VLCKit
+
+struct VLCVideoHostView: NSViewRepresentable {
+    let vlcPlayer: VLCMediaPlayer
+    let aspectRatio: AspectRatioMode
+
+    func makeNSView(context: Context) -> VLCVideoView {
+        let view = VLCVideoView()
+        view.backColor = .black
+        view.fillScreen = (aspectRatio == .fill)
+        vlcPlayer.drawable = view
+        vlcPlayer.videoFitMode = aspectRatio.vlcFitMode
+        return view
+    }
+
+    func updateNSView(_ nsView: VLCVideoView, context: Context) {
+        if (vlcPlayer.drawable as? VLCVideoView) !== nsView {
+            vlcPlayer.drawable = nsView
+        }
+        nsView.fillScreen = (aspectRatio == .fill)
+        vlcPlayer.videoFitMode = aspectRatio.vlcFitMode
+    }
+}
 
 struct AVPlayerLayerView: NSViewRepresentable {
     let player: AVPlayer
@@ -63,14 +86,20 @@ struct PlayerStageView: View {
             Color.black
 
             if let item = engine.currentItem {
-                AVPlayerLayerView(player: engine.player, videoGravity: engine.aspectRatio.videoGravity)
-                    .contentShape(Rectangle())
-                    .onTapGesture(count: 2) {
-                        toggleFullscreen()
+                Group {
+                    if engine.activeBackend == .vlc {
+                        VLCVideoHostView(vlcPlayer: engine.vlcPlayer, aspectRatio: engine.aspectRatio)
+                    } else {
+                        AVPlayerLayerView(player: engine.player, videoGravity: engine.aspectRatio.videoGravity)
                     }
-                    .onTapGesture(count: 1) {
-                        revealControls()
-                    }
+                }
+                .contentShape(Rectangle())
+                .onTapGesture(count: 2) {
+                    toggleFullscreen()
+                }
+                .onTapGesture(count: 1) {
+                    revealControls()
+                }
 
                 statusOverlay(for: item)
 
@@ -159,6 +188,14 @@ struct PlayerStageView: View {
                         Label("Retry", systemImage: "arrow.clockwise")
                     }
                     .buttonStyle(.borderedProminent)
+
+                    let altBackend: PlaybackBackend = engine.activeBackend == .vlc ? .avPlayer : .vlc
+                    Button {
+                        engine.reload(withBackend: altBackend)
+                    } label: {
+                        Label("Try \(altBackend.shortName)", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .buttonStyle(.bordered)
 
                     Button {
                         state.openInExternalPlayer(item)
@@ -460,6 +497,7 @@ struct PlayerStageView: View {
             Text("Stream Diagnostics")
                 .font(.headline)
             Divider()
+            statRow("Engine", engine.activeBackend.shortName)
             statRow("Resolution", engine.diagnostics.resolution)
             statRow("Indicated Bitrate", engine.diagnostics.indicatedBitrateMbps)
             statRow("Observed Bitrate", engine.diagnostics.observedBitrateMbps)
@@ -469,6 +507,7 @@ struct PlayerStageView: View {
                 statRow("Container", ext.uppercased())
             }
             statRow("User-Agent", engine.activeUserAgentLabel)
+            statRow("URL", engine.activeURLLabel)
         }
         .padding(14)
         .frame(width: 260)

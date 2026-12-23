@@ -12,6 +12,7 @@ DIST_DIR="$SCRIPT_DIR/dist"
 APP_BUNDLE="$DIST_DIR/${APP_NAME}.app"
 CONTENTS="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
+FRAMEWORKS_DIR="$CONTENTS/Frameworks"
 RESOURCES_DIR="$CONTENTS/Resources"
 
 ARCH_ARGS=()
@@ -41,11 +42,39 @@ lipo -info "$BIN_PATH" || file "$BIN_PATH"
 
 echo "▸ Assembling ${APP_BUNDLE}..."
 rm -rf "$APP_BUNDLE"
-mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
+mkdir -p "$MACOS_DIR" "$FRAMEWORKS_DIR" "$RESOURCES_DIR"
 
 cp "$BIN_PATH" "$MACOS_DIR/$APP_NAME"
 chmod +x "$MACOS_DIR/$APP_NAME"
 cp "$SCRIPT_DIR/Resources/Info.plist" "$CONTENTS/Info.plist"
+
+# Embed VLCKit.framework (required at runtime via @rpath/VLCKit.framework)
+VLC_FRAMEWORK=""
+for candidate in \
+  "$BIN_DIR/VLCKit.framework" \
+  "$SCRIPT_DIR/.build/artifacts/"*"/VLCKit/VLCKit.xcframework/macos-arm64_x86_64/VLCKit.framework" \
+  "$SCRIPT_DIR/.build/artifacts/"*"/VLCKit/VLCKit.xcframework/macos-x86_64/VLCKit.framework"; do
+  if [[ -d "$candidate" ]]; then
+    VLC_FRAMEWORK="$candidate"
+    break
+  fi
+done
+
+if [[ -z "$VLC_FRAMEWORK" ]]; then
+  VLC_FRAMEWORK="$(find "$SCRIPT_DIR/.build" -path "*macos*" -name "VLCKit.framework" -type d 2>/dev/null | head -n 1 || true)"
+fi
+
+if [[ -n "$VLC_FRAMEWORK" && -d "$VLC_FRAMEWORK" ]]; then
+  echo "▸ Embedding $(basename "$VLC_FRAMEWORK") from $VLC_FRAMEWORK..."
+  cp -R "$VLC_FRAMEWORK" "$FRAMEWORKS_DIR/"
+  # Ensure executable searches Contents/Frameworks for VLCKit.framework
+  if ! otool -l "$MACOS_DIR/$APP_NAME" | grep -q "@executable_path/../Frameworks"; then
+    install_name_tool -add_rpath "@executable_path/../Frameworks" "$MACOS_DIR/$APP_NAME"
+  fi
+else
+  echo "✗ Could not locate VLCKit.framework to embed!" >&2
+  exit 1
+fi
 
 if [[ -f "$SCRIPT_DIR/Resources/AppIcon.png" ]]; then
   ICONSET="$DIST_DIR/${APP_NAME}.iconset"
@@ -66,6 +95,9 @@ if [[ -f "$SCRIPT_DIR/Resources/AppIcon.png" ]]; then
 fi
 
 echo "▸ Ad-hoc signing ${APP_BUNDLE}..."
+codesign --force --deep --sign - "$FRAMEWORKS_DIR/VLCKit.framework" >/dev/null 2>&1 || true
 codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
 
+echo "▸ App bundle size:"
+du -sh "$APP_BUNDLE"
 echo "✓ Done: $APP_BUNDLE"

@@ -9,6 +9,18 @@ struct SettingsView: View {
         Form {
             Section("Xtream Playback") {
                 Picker(
+                    "Playback Engine",
+                    selection: Binding(
+                        get: { state.settings.playbackBackend },
+                        set: { value in state.updateSettings { $0.playbackBackend = value } }
+                    )
+                ) {
+                    ForEach(PlaybackBackend.allCases) { backend in
+                        Text(backend.displayName).tag(backend)
+                    }
+                }
+
+                Picker(
                     "Default Stream Format",
                     selection: Binding(
                         get: { state.settings.defaultStreamFormat },

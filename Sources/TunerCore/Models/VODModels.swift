@@ -24,6 +24,7 @@ public struct VODMovie: Identifiable, Hashable, Codable, Sendable {
     public let containerExtension: String
     public let addedAt: Date?
     public let userAgent: String?
+    public let directSourceURL: URL?
 
     public init(
         id: String,
@@ -38,7 +39,8 @@ public struct VODMovie: Identifiable, Hashable, Codable, Sendable {
         year: String? = nil,
         containerExtension: String = "mp4",
         addedAt: Date? = nil,
-        userAgent: String? = nil
+        userAgent: String? = nil,
+        directSourceURL: URL? = nil
     ) {
         self.id = id
         self.accountID = accountID
@@ -53,19 +55,23 @@ public struct VODMovie: Identifiable, Hashable, Codable, Sendable {
         self.containerExtension = containerExtension.nilIfBlank ?? "mp4"
         self.addedAt = addedAt
         self.userAgent = userAgent?.nilIfBlank
+        self.directSourceURL = directSourceURL
     }
 
     public func asPlayableItem() -> PlayableItem {
-        PlayableItem(
+        let primary = directSourceURL ?? streamURL
+        let fallbacks = directSourceURL != nil ? [streamURL] : nil
+        return PlayableItem(
             id: id,
             accountID: accountID,
             title: name,
             subtitle: [year, categoryName].compactMap { $0 }.joined(separator: " · "),
-            streamURL: streamURL,
+            streamURL: primary,
             artworkURL: posterURL,
             kind: .movie,
             userAgent: userAgent,
-            containerExtension: containerExtension
+            containerExtension: containerExtension,
+            fallbackURLs: fallbacks
         )
     }
 }

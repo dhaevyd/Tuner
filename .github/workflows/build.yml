@@ -18,6 +18,14 @@ jobs:
       - name: Show Swift version
         run: swift --version
 
+      - name: Cache SwiftPM artifacts (VLCKit)
+        uses: actions/cache@v4
+        with:
+          path: .build/artifacts
+          key: spm-artifacts-${{ hashFiles('Package.swift') }}
+          restore-keys: |
+            spm-artifacts-
+
       - name: Run unit tests
         run: swift test
 
@@ -26,11 +34,12 @@ jobs:
           chmod +x build.sh
           ./build.sh release x86_64
           lipo -info dist/Tuner.app/Contents/MacOS/Tuner
+          otool -L dist/Tuner.app/Contents/MacOS/Tuner | grep -i vlc || true
 
       - name: Archive app bundle
         run: |
           cd dist
-          zip -r Tuner-macOS.zip Tuner.app
+          zip -ry Tuner-macOS.zip Tuner.app
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

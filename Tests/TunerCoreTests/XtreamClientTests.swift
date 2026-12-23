@@ -82,4 +82,58 @@ final class XtreamClientTests: XCTestCase {
         XCTAssertTrue(info.supportsHLS)
         XCTAssertEqual(info.daysUntilExpiration, 10)
     }
+
+    func testPreferredLiveFormatRespectsAllowedFormats() {
+        let tsOnly = XtreamAccountInfo(
+            username: "u",
+            status: "Active",
+            expirationDate: nil,
+            isTrial: false,
+            activeConnections: 0,
+            maxConnections: 1,
+            allowedFormats: ["ts"],
+            serverTimezone: nil
+        )
+        XCTAssertEqual(tsOnly.preferredLiveFormat(requested: .m3u8), .ts)
+        XCTAssertFalse(tsOnly.supportsHLS)
+        XCTAssertTrue(tsOnly.supportsTS)
+    }
+
+    func testLiveStreamCandidatesIncludeDirectFallbackAndAltHost() {
+        let apiBase = URL(string: "http://api.example:8080")!
+        let altBase = URL(string: "https://cdn.example:8443")!
+        let candidates = XtreamClient.liveStreamCandidates(
+            baseURL: apiBase,
+            alternateBaseURL: altBase,
+            username: "bob",
+            password: "pw",
+            streamID: 99,
+            preferredFormat: .m3u8,
+            directSource: "https://direct.example/stream.m3u8"
+        )
+        XCTAssertEqual(candidates.first?.absoluteString, "https://direct.example/stream.m3u8")
+        XCTAssertTrue(candidates.contains(URL(string: "http://api.example:8080/live/bob/pw/99.m3u8")!))
+        XCTAssertTrue(candidates.contains(URL(string: "http://api.example:8080/live/bob/pw/99.ts")!))
+        XCTAssertTrue(candidates.contains(URL(string: "http://api.example:8080/bob/pw/99")!))
+        XCTAssertTrue(candidates.contains(URL(string: "https://cdn.example:8443/live/bob/pw/99.m3u8")!))
+    }
+
+    func testAlternateStreamBaseURL() {
+        let apiBase = URL(string: "http://panel.example:8080")!
+        let info = XtreamAccountInfo(
+            username: "u",
+            status: "Active",
+            expirationDate: nil,
+            isTrial: false,
+            activeConnections: 0,
+            maxConnections: 1,
+            allowedFormats: [],
+            serverTimezone: nil,
+            serverURL: "stream.example",
+            serverProtocol: "https",
+            serverPort: "80",
+            serverHTTPSPort: "8443"
+        )
+        XCTAssertEqual(info.alternateStreamBaseURL(comparing: apiBase)?.absoluteString, "https://stream.example:8443")
+    }
 }

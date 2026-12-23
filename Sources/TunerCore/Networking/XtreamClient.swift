@@ -115,6 +115,43 @@ public struct XtreamClient: Sendable {
         return URL(string: "\(base)/live/\(user)/\(pass)/\(streamID).\(format.rawValue)")
     }
 
+    /// Generates ordered deduplicated URL candidates matching how mature Xtream apps recover from 403/404.
+    public static func liveStreamCandidates(
+        baseURL: URL,
+        alternateBaseURL: URL? = nil,
+        username: String,
+        password: String,
+        streamID: Int,
+        preferredFormat: XtreamStreamFormat,
+        directSource: String? = nil
+    ) -> [URL] {
+        var candidates: [URL] = []
+        func appendUnique(_ url: URL?) {
+            guard let url, !candidates.contains(url) else { return }
+            candidates.append(url)
+        }
+
+        if let rawDirect = directSource?.nilIfBlank,
+           let directURL = URL(string: rawDirect),
+           let scheme = directURL.scheme?.lowercased(),
+           scheme == "http" || scheme == "https" {
+            appendUnique(directURL)
+        }
+
+        let user = encodePathComponent(username)
+        let pass = encodePathComponent(password)
+        let secondaryFormat: XtreamStreamFormat = preferredFormat == .m3u8 ? .ts : .m3u8
+        let bases = [baseURL] + (alternateBaseURL.map { [$0] } ?? [])
+
+        for root in bases {
+            let base = root.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            appendUnique(URL(string: "\(base)/live/\(user)/\(pass)/\(streamID).\(preferredFormat.rawValue)"))
+            appendUnique(URL(string: "\(base)/live/\(user)/\(pass)/\(streamID).\(secondaryFormat.rawValue)"))
+            appendUnique(URL(string: "\(base)/\(user)/\(pass)/\(streamID)"))
+        }
+        return candidates
+    }
+
     public static func movieStreamURL(
         baseURL: URL,
         username: String,
@@ -215,7 +252,10 @@ public struct XtreamClient: Sendable {
             maxConnections: max(1, Int(userInfo.maxConnections ?? "1") ?? 1),
             allowedFormats: userInfo.allowedOutputFormats ?? [],
             serverTimezone: response.serverInfo?.timezone,
-            serverURL: response.serverInfo?.url
+            serverURL: response.serverInfo?.url,
+            serverProtocol: response.serverInfo?.serverProtocol,
+            serverPort: response.serverInfo?.port,
+            serverHTTPSPort: response.serverInfo?.httpsPort
         )
     }
 
@@ -229,7 +269,7 @@ public struct XtreamClient: Sendable {
             throw XtreamError.invalidBaseURL
         }
         let ua = account.userAgent ?? defaultUserAgent
-        let format = account.effectiveFormat(defaultFormat: defaultFormat)
+        let requestedFormat = account.effectiveFormat(defaultFormat: defaultFormat)
 
         let info = try await authenticate(
             baseURL: baseURL,
@@ -237,13 +277,16 @@ public struct XtreamClient: Sendable {
             password: password,
             userAgent: ua
         )
+        let effectiveFormat = info.preferredLiveFormat(requested: requestedFormat)
+        let alternateBase = info.alternateStreamBaseURL(comparing: baseURL)
 
         async let liveTask = fetchLiveCatalog(
             accountID: account.id,
             baseURL: baseURL,
+            alternateBaseURL: alternateBase,
             username: account.username,
             password: password,
-            format: format,
+            format: effectiveFormat,
             userAgent: ua
         )
         async let vodTask = fetchVODCatalog(
@@ -279,6 +322,7 @@ public struct XtreamClient: Sendable {
     public func fetchLiveCatalog(
         accountID: UUID,
         baseURL: URL,
+        alternateBaseURL: URL? = nil,
         username: String,
         password: String,
         format: XtreamStreamFormat,
@@ -299,13 +343,18 @@ public struct XtreamClient: Sendable {
 
         let rawStreams = try decode([XtreamLiveStreamDTO].self, from: await streamData)
         let channels = rawStreams.compactMap { dto -> LiveChannel? in
-            guard let url = Self.liveStreamURL(
+            let candidates = Self.liveStreamCandidates(
                 baseURL: baseURL,
+                alternateBaseURL: alternateBaseURL,
                 username: username,
                 password: password,
                 streamID: dto.streamID,
-                format: format
-            ) else { return nil }
+                preferredFormat: format,
+                directSource: dto.directSource
+            )
+            guard let primaryURL = candidates.first else { return nil }
+            let directURL = dto.directSource?.nilIfBlank.flatMap { URL(string: $0) }
+            let fallbacks = candidates.count > 1 ? Array(candidates.dropFirst()) : nil
 
             let catID = dto.categoryID ?? "0"
             let catName = categoryMap[catID] ?? "Live TV"
@@ -316,14 +365,16 @@ public struct XtreamClient: Sendable {
                 name: dto.name,
                 categoryID: catID,
                 categoryName: catName,
-                streamURL: url,
+                streamURL: primaryURL,
                 logoURL: dto.streamIcon?.nilIfBlank.flatMap { URL(string: $0) },
                 epgChannelID: dto.epgChannelID,
                 channelNumber: dto.num,
                 hasArchive: (dto.tvArchive ?? 0) > 0,
                 archiveDays: dto.tvArchiveDuration ?? 0,
                 userAgent: userAgent,
-                addedAt: dto.added.flatMap { TimeInterval($0) }.map { Date(timeIntervalSince1970: $0) }
+                addedAt: dto.added.flatMap { TimeInterval($0) }.map { Date(timeIntervalSince1970: $0) },
+                directSourceURL: directURL,
+                fallbackURLs: fallbacks
             )
         }
         return (categories, channels)
@@ -374,7 +425,8 @@ public struct XtreamClient: Sendable {
                 year: dto.year,
                 containerExtension: ext,
                 addedAt: dto.added.flatMap { TimeInterval($0) }.map { Date(timeIntervalSince1970: $0) },
-                userAgent: userAgent
+                userAgent: userAgent,
+                directSourceURL: dto.directSource?.nilIfBlank.flatMap { URL(string: $0) }
             )
         }
         return (categories, movies)
@@ -761,6 +813,24 @@ private struct XtreamAuthResponse: Decodable {
     struct ServerInfo: Decodable {
         let url: String?
         let timezone: String?
+        let serverProtocol: String?
+        let port: String?
+        let httpsPort: String?
+
+        enum CodingKeys: String, CodingKey {
+            case url, timezone, port
+            case serverProtocol = "server_protocol"
+            case httpsPort = "https_port"
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            url = try? c.decode(String.self, forKey: .url)
+            timezone = try? c.decode(String.self, forKey: .timezone)
+            serverProtocol = try? c.decode(String.self, forKey: .serverProtocol)
+            port = (try? c.decode(FlexibleString.self, forKey: .port))?.value
+            httpsPort = (try? c.decode(FlexibleString.self, forKey: .httpsPort))?.value
+        }
     }
 }
 
@@ -790,6 +860,7 @@ private struct XtreamLiveStreamDTO: Decodable {
     let tvArchive: Int?
     let tvArchiveDuration: Int?
     let added: String?
+    let directSource: String?
 
     enum CodingKeys: String, CodingKey {
         case num, name, added
@@ -799,6 +870,7 @@ private struct XtreamLiveStreamDTO: Decodable {
         case categoryID = "category_id"
         case tvArchive = "tv_archive"
         case tvArchiveDuration = "tv_archive_duration"
+        case directSource = "direct_source"
     }
 
     init(from decoder: Decoder) throws {
@@ -812,6 +884,7 @@ private struct XtreamLiveStreamDTO: Decodable {
         tvArchive = (try? c.decode(FlexibleInt.self, forKey: .tvArchive))?.value
         tvArchiveDuration = (try? c.decode(FlexibleInt.self, forKey: .tvArchiveDuration))?.value
         added = (try? c.decode(FlexibleString.self, forKey: .added))?.value
+        directSource = try? c.decode(String.self, forKey: .directSource)
     }
 }
 
@@ -825,6 +898,7 @@ private struct XtreamVODStreamDTO: Decodable {
     let rating5Based: Double?
     let year: String?
     let added: String?
+    let directSource: String?
 
     enum CodingKeys: String, CodingKey {
         case name, year, added
@@ -834,6 +908,7 @@ private struct XtreamVODStreamDTO: Decodable {
         case containerExtension = "container_extension"
         case ratingValue = "rating"
         case rating5Based = "rating_5based"
+        case directSource = "direct_source"
     }
 
     init(from decoder: Decoder) throws {
@@ -847,6 +922,7 @@ private struct XtreamVODStreamDTO: Decodable {
         rating5Based = (try? c.decode(FlexibleDouble.self, forKey: .rating5Based))?.value
         year = (try? c.decode(FlexibleString.self, forKey: .year))?.value
         added = (try? c.decode(FlexibleString.self, forKey: .added))?.value
+        directSource = try? c.decode(String.self, forKey: .directSource)
     }
 }
 

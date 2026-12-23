@@ -1,14 +1,49 @@
 import Foundation
 import TunerCore
 
+enum PlaybackBackend: String, Codable, CaseIterable, Identifiable, Sendable {
+    case vlc
+    case avPlayer
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .vlc: return "VLCKit (Recommended — TS, MKV, HLS, AC-3)"
+        case .avPlayer: return "AVPlayer (Native Apple — HLS / MP4)"
+        }
+    }
+
+    var shortName: String {
+        switch self {
+        case .vlc: return "VLCKit"
+        case .avPlayer: return "AVPlayer"
+        }
+    }
+}
+
 struct AppSettings: Codable, Sendable, Equatable {
+    var playbackBackend: PlaybackBackend = .vlc
     var defaultStreamFormat: XtreamStreamFormat = .m3u8
-    /// Empty string uses AVPlayer's native User-Agent (avoids 403 blocks on strict panels/WAFs).
+    /// Empty string lets the engine use standard player defaults (avoids 403 blocks on strict panels/WAFs).
     var defaultUserAgent: String = ""
     var preferredExternalPlayer: ExternalPlayer = .auto
     var autoRefreshEPGHours: Int = 12
     var autoFallbackToExternalPlayer: Bool = false
     var showChannelNumbers: Bool = true
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        playbackBackend = (try? c.decode(PlaybackBackend.self, forKey: .playbackBackend)) ?? .vlc
+        defaultStreamFormat = (try? c.decode(XtreamStreamFormat.self, forKey: .defaultStreamFormat)) ?? .m3u8
+        defaultUserAgent = (try? c.decode(String.self, forKey: .defaultUserAgent)) ?? ""
+        preferredExternalPlayer = (try? c.decode(ExternalPlayer.self, forKey: .preferredExternalPlayer)) ?? .auto
+        autoRefreshEPGHours = (try? c.decode(Int.self, forKey: .autoRefreshEPGHours)) ?? 12
+        autoFallbackToExternalPlayer = (try? c.decode(Bool.self, forKey: .autoFallbackToExternalPlayer)) ?? false
+        showChannelNumbers = (try? c.decode(Bool.self, forKey: .showChannelNumbers)) ?? true
+    }
 }
 
 struct CachedCatalog: Codable, Sendable {

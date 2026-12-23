@@ -15,6 +15,8 @@ public struct LiveChannel: Identifiable, Hashable, Codable, Sendable {
     public let archiveDays: Int
     public let userAgent: String?
     public let addedAt: Date?
+    public let directSourceURL: URL?
+    public let fallbackURLs: [URL]?
 
     public init(
         id: String,
@@ -30,7 +32,9 @@ public struct LiveChannel: Identifiable, Hashable, Codable, Sendable {
         hasArchive: Bool = false,
         archiveDays: Int = 0,
         userAgent: String? = nil,
-        addedAt: Date? = nil
+        addedAt: Date? = nil,
+        directSourceURL: URL? = nil,
+        fallbackURLs: [URL]? = nil
     ) {
         self.id = id
         self.accountID = accountID
@@ -46,6 +50,8 @@ public struct LiveChannel: Identifiable, Hashable, Codable, Sendable {
         self.archiveDays = max(0, archiveDays)
         self.userAgent = userAgent?.nilIfBlank
         self.addedAt = addedAt
+        self.directSourceURL = directSourceURL
+        self.fallbackURLs = fallbackURLs
     }
 
     public var isHLS: Bool {
@@ -67,17 +73,18 @@ public struct LiveChannel: Identifiable, Hashable, Codable, Sendable {
             accountID: accountID,
             title: name,
             subtitle: categoryName,
-            streamURL: streamURL,
+            streamURL: directSourceURL ?? streamURL,
             artworkURL: logoURL,
             kind: .live,
             userAgent: userAgent,
             liveStreamID: streamID,
-            liveChannel: self
+            liveChannel: self,
+            fallbackURLs: fallbackURLs
         )
     }
 }
 
-/// Unified playable item passed to the AVPlayer engine, mini-player, and watch history.
+/// Unified playable item passed to the playback engine, mini-player, and watch history.
 public struct PlayableItem: Identifiable, Hashable, Codable, Sendable {
     public let id: String
     public let accountID: UUID
@@ -90,6 +97,7 @@ public struct PlayableItem: Identifiable, Hashable, Codable, Sendable {
     public let containerExtension: String?
     public let liveStreamID: Int?
     public let liveChannel: LiveChannel?
+    public let fallbackURLs: [URL]?
 
     public init(
         id: String,
@@ -102,7 +110,8 @@ public struct PlayableItem: Identifiable, Hashable, Codable, Sendable {
         userAgent: String? = nil,
         containerExtension: String? = nil,
         liveStreamID: Int? = nil,
-        liveChannel: LiveChannel? = nil
+        liveChannel: LiveChannel? = nil,
+        fallbackURLs: [URL]? = nil
     ) {
         self.id = id
         self.accountID = accountID
@@ -115,6 +124,16 @@ public struct PlayableItem: Identifiable, Hashable, Codable, Sendable {
         self.containerExtension = containerExtension?.nilIfBlank
         self.liveStreamID = liveStreamID
         self.liveChannel = liveChannel
+        self.fallbackURLs = fallbackURLs
+    }
+
+    /// Ordered deduplicated list of stream URLs to attempt during playback.
+    public var urlCandidates: [URL] {
+        var urls: [URL] = [streamURL]
+        for candidate in fallbackURLs ?? [] where !urls.contains(candidate) {
+            urls.append(candidate)
+        }
+        return urls
     }
 
     public var isLive: Bool {

@@ -53,6 +53,9 @@ public struct XtreamAccountInfo: Codable, Hashable, Sendable {
     public let allowedFormats: [String]
     public let serverTimezone: String?
     public let serverURL: String?
+    public let serverProtocol: String?
+    public let serverPort: String?
+    public let serverHTTPSPort: String?
 
     public init(
         username: String,
@@ -63,7 +66,10 @@ public struct XtreamAccountInfo: Codable, Hashable, Sendable {
         maxConnections: Int,
         allowedFormats: [String],
         serverTimezone: String?,
-        serverURL: String? = nil
+        serverURL: String? = nil,
+        serverProtocol: String? = nil,
+        serverPort: String? = nil,
+        serverHTTPSPort: String? = nil
     ) {
         self.username = username
         self.status = status
@@ -74,6 +80,9 @@ public struct XtreamAccountInfo: Codable, Hashable, Sendable {
         self.allowedFormats = allowedFormats
         self.serverTimezone = serverTimezone
         self.serverURL = serverURL
+        self.serverProtocol = serverProtocol
+        self.serverPort = serverPort
+        self.serverHTTPSPort = serverHTTPSPort
     }
 
     public var isActive: Bool {
@@ -95,6 +104,40 @@ public struct XtreamAccountInfo: Codable, Hashable, Sendable {
 
     public var supportsHLS: Bool {
         allowedFormats.isEmpty || allowedFormats.contains { $0.lowercased() == "m3u8" }
+    }
+
+    public var supportsTS: Bool {
+        allowedFormats.isEmpty || allowedFormats.contains { $0.lowercased() == "ts" }
+    }
+
+    /// Respects `user_info.allowed_output_formats` so we never request a disabled format.
+    public func preferredLiveFormat(requested: XtreamStreamFormat) -> XtreamStreamFormat {
+        guard !allowedFormats.isEmpty else { return requested }
+        let lower = Set(allowedFormats.map { $0.lowercased() })
+        if lower.contains(requested.rawValue) {
+            return requested
+        }
+        if lower.contains("m3u8") { return .m3u8 }
+        if lower.contains("ts") { return .ts }
+        return requested
+    }
+
+    /// Builds an alternate base URL from `server_info` when a panel serves streams from a different host/port.
+    public func alternateStreamBaseURL(comparing apiBaseURL: URL) -> URL? {
+        guard let host = serverURL?.nilIfBlank else { return nil }
+        let proto = (serverProtocol?.nilIfBlank?.lowercased() == "https") ? "https" : (apiBaseURL.scheme ?? "http")
+        let portStr = proto == "https" ? serverHTTPSPort?.nilIfBlank : serverPort?.nilIfBlank
+        var components = URLComponents()
+        components.scheme = proto
+        components.host = host
+        if let portStr, let port = Int(portStr),
+           !((proto == "http" && port == 80) || (proto == "https" && port == 443)) {
+            components.port = port
+        }
+        guard let url = components.url else { return nil }
+        let normA = url.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+        let normB = apiBaseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+        return normA == normB ? nil : url
     }
 }
 
