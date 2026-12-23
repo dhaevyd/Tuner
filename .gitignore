@@ -1,0 +1,24 @@
+# macOS & Xcode
+.DS_Store
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+DerivedData/
+.build/
+.swiftpm/
+
+# Build artifacts
+build/
+dist/
+*.app
+*.dmg
+*.zip
+Tuner.iconset/
+
+# Local secrets & playlists
+*.m3u
+*.m3u8
+*.xml
+!Tests/**/*.m3u
+!Tests/**/*.xml
+.env

@@ -1,0 +1,39 @@
+name: Build Tuner (macOS)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Swift version
+        run: swift --version
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Build Universal Tuner.app (arm64 + x86_64)
+        run: |
+          chmod +x build.sh
+          ./build.sh release universal
+          lipo -info dist/Tuner.app/Contents/MacOS/Tuner
+
+      - name: Archive app bundle
+        run: |
+          cd dist
+          zip -r Tuner-macOS.zip Tuner.app
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Tuner-macOS
+          path: dist/Tuner-macOS.zip
