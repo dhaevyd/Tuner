@@ -145,9 +145,12 @@ public struct XtreamClient: Sendable {
 
         for root in bases {
             let base = root.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            // Standard Xtream /live/ paths + Jellyfin.Xtream no-/live/ paths
+            appendUnique(URL(string: "\(base)/\(user)/\(pass)/\(streamID).\(preferredFormat.rawValue)"))
+            appendUnique(URL(string: "\(base)/\(user)/\(pass)/\(streamID).\(secondaryFormat.rawValue)"))
+            appendUnique(URL(string: "\(base)/\(user)/\(pass)/\(streamID)"))
             appendUnique(URL(string: "\(base)/live/\(user)/\(pass)/\(streamID).\(preferredFormat.rawValue)"))
             appendUnique(URL(string: "\(base)/live/\(user)/\(pass)/\(streamID).\(secondaryFormat.rawValue)"))
-            appendUnique(URL(string: "\(base)/\(user)/\(pass)/\(streamID)"))
         }
         return candidates
     }

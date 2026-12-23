@@ -192,7 +192,7 @@ final class PlayerEngine {
             preferredBackend = backend
         }
         activeBackend = preferredBackend
-        urlCandidates = item.urlCandidates.map(Self.strippingDefaultPort)
+        urlCandidates = Self.expandedURLCandidates(for: item)
         urlAttemptIndex = 0
         uaCandidates = buildUserAgentCandidates(for: item, backend: activeBackend)
         uaAttemptIndex = 0
@@ -207,7 +207,7 @@ final class PlayerEngine {
         } else {
             activeBackend = preferredBackend
         }
-        urlCandidates = item.urlCandidates.map(Self.strippingDefaultPort)
+        urlCandidates = Self.expandedURLCandidates(for: item)
         urlAttemptIndex = 0
         uaCandidates = buildUserAgentCandidates(for: item, backend: activeBackend)
         uaAttemptIndex = 0
@@ -545,19 +545,68 @@ final class PlayerEngine {
 
     // MARK: - Smart Fallback & Diagnostics
 
+    private nonisolated static func expandedURLCandidates(for item: PlayableItem) -> [URL] {
+        var urls: [URL] = []
+        func append(_ url: URL?) {
+            guard let url else { return }
+            let clean = strippingDefaultPort(url)
+            if !urls.contains(clean) {
+                urls.append(clean)
+            }
+        }
+
+        // First include any precomputed URLs (e.g. direct_source, alt server_info host)
+        for candidate in item.urlCandidates {
+            append(candidate)
+        }
+
+        // Synthesize Jellyfin.Xtream no-/live/ and standard /live/ variants even for cached channels
+        if item.isLive {
+            let baseList = urls
+            for existing in baseList {
+                let parts = existing.path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+                guard let scheme = existing.scheme, let host = existing.host else { continue }
+                let port = existing.port.map { ":\($0)" } ?? ""
+                let root = "\(scheme)://\(host)\(port)"
+
+                if parts.count >= 4 && parts[0].lowercased() == "live" {
+                    let user = parts[1]
+                    let pass = parts[2]
+                    let idPart = parts[3].split(separator: ".").first.map(String.init) ?? parts[3]
+                    append(URL(string: "\(root)/\(user)/\(pass)/\(idPart)"))
+                    append(URL(string: "\(root)/\(user)/\(pass)/\(idPart).m3u8"))
+                    append(URL(string: "\(root)/\(user)/\(pass)/\(idPart).ts"))
+                    append(URL(string: "\(root)/live/\(user)/\(pass)/\(idPart).m3u8"))
+                    append(URL(string: "\(root)/live/\(user)/\(pass)/\(idPart).ts"))
+                } else if parts.count == 3 {
+                    let user = parts[0]
+                    let pass = parts[1]
+                    let idPart = parts[2].split(separator: ".").first.map(String.init) ?? parts[2]
+                    append(URL(string: "\(root)/\(user)/\(pass)/\(idPart)"))
+                    append(URL(string: "\(root)/\(user)/\(pass)/\(idPart).m3u8"))
+                    append(URL(string: "\(root)/\(user)/\(pass)/\(idPart).ts"))
+                    append(URL(string: "\(root)/live/\(user)/\(pass)/\(idPart).m3u8"))
+                    append(URL(string: "\(root)/live/\(user)/\(pass)/\(idPart).ts"))
+                }
+            }
+        }
+
+        return urls
+    }
+
     private func handleAttemptFailure(message: String, allowFallback: Bool) {
         guard let item = currentItem, !isAdvancingFallback else { return }
 
         if allowFallback {
-            // Try next User-Agent on current URL first (fast), then move to next URL candidate!
-            if uaAttemptIndex + 1 < uaCandidates.count {
-                uaAttemptIndex += 1
-                let nextUA = uaCandidates[uaAttemptIndex] ?? "Default"
+            // Try next URL candidate first if it looks like a URL-path rejection (403/404), fast!
+            if urlAttemptIndex + 1 < urlCandidates.count {
+                urlAttemptIndex += 1
+                let nextLabel = Self.redactedURLString(urlCandidates[urlAttemptIndex])
                 status = .buffering
-                lastErrorDetail = "Retrying \(activeURLLabel) with UA: \(nextUA)…"
+                lastErrorDetail = "Trying alternate path: \(nextLabel)…"
                 isAdvancingFallback = true
                 Task { @MainActor [weak self] in
-                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    try? await Task.sleep(nanoseconds: 200_000_000)
                     guard let self, self.currentItem?.id == item.id else { return }
                     self.isAdvancingFallback = false
                     self.startCurrentAttempt(item: item)
@@ -565,15 +614,16 @@ final class PlayerEngine {
                 return
             }
 
-            if urlAttemptIndex + 1 < urlCandidates.count {
-                urlAttemptIndex += 1
-                uaAttemptIndex = 0
-                let nextLabel = Self.redactedURLString(urlCandidates[urlAttemptIndex])
+            // All URL shapes failed with current UA — try next User-Agent starting from candidate 0
+            if uaAttemptIndex + 1 < uaCandidates.count {
+                uaAttemptIndex += 1
+                urlAttemptIndex = 0
+                let nextUA = uaCandidates[uaAttemptIndex] ?? "Default"
                 status = .buffering
-                lastErrorDetail = "Trying alternate stream path: \(nextLabel)…"
+                lastErrorDetail = "Retrying stream shapes with UA: \(nextUA)…"
                 isAdvancingFallback = true
                 Task { @MainActor [weak self] in
-                    try? await Task.sleep(nanoseconds: 300_000_000)
+                    try? await Task.sleep(nanoseconds: 200_000_000)
                     guard let self, self.currentItem?.id == item.id else { return }
                     self.isAdvancingFallback = false
                     self.startCurrentAttempt(item: item)
