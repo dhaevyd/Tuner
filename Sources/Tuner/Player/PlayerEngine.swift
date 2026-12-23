@@ -89,9 +89,9 @@ final class PlayerEngine {
 
     private var statusObservation: NSKeyValueObservation?
     private var timeControlObservation: NSKeyValueObservation?
-    private var endObserver: NSObjectProtocol?
-    private var periodicTimeObserver: Any?
-    private var diagnosticsTask: Task<Void, Never>?
+    private nonisolated(unsafe) var endObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var periodicTimeObserver: Any?
+    private nonisolated(unsafe) var diagnosticsTask: Task<Void, Never>?
     private var audibleGroup: AVMediaSelectionGroup?
     private var legibleGroup: AVMediaSelectionGroup?
     private var lastReportedSaveTime: Date = .distantPast
@@ -301,8 +301,9 @@ final class PlayerEngine {
         if item.isLive && retryCount < maxRetries && !item.isLikelyUnsupportedByAVPlayer {
             retryCount += 1
             status = .buffering
+            let delaySeconds = UInt64(retryCount) * 1_500_000_000
             Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64(retryCount) * 1_500_000_000)
+                try? await Task.sleep(nanoseconds: delaySeconds)
                 guard let self, self.currentItem?.id == item.id else { return }
                 self.startPlayback(item: item, resumeAt: nil)
             }

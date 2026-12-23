@@ -31,7 +31,9 @@ struct CachedImageView: View {
         .task(id: url) {
             image = nil
             guard let url else { return }
-            image = await LogoCache.shared.image(for: url)
+            if let data = await LogoCache.shared.imageData(for: url) {
+                image = NSImage(data: data)
+            }
         }
     }
 }

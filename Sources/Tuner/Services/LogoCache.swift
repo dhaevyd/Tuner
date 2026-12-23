@@ -1,14 +1,13 @@
-import AppKit
 import CryptoKit
 import Foundation
 
 actor LogoCache {
     static let shared = LogoCache()
 
-    private let memoryCache = NSCache<NSString, NSImage>()
+    private let memoryCache = NSCache<NSString, NSData>()
     private let diskDirectory: URL
     private let session: URLSession
-    private var inFlight: [URL: Task<NSImage?, Never>] = [:]
+    private var inFlight: [URL: Task<Data?, Never>] = [:]
 
     init() {
         memoryCache.countLimit = 400
@@ -23,40 +22,40 @@ actor LogoCache {
         self.session = URLSession(configuration: config)
     }
 
-    func image(for url: URL) async -> NSImage? {
+    func imageData(for url: URL) async -> Data? {
         let key = url.absoluteString as NSString
         if let cached = memoryCache.object(forKey: key) {
-            return cached
+            return cached as Data
         }
 
         let diskURL = diskPath(for: url)
-        if let data = try? Data(contentsOf: diskURL), let img = NSImage(data: data) {
-            memoryCache.setObject(img, forKey: key)
-            return img
+        if let data = try? Data(contentsOf: diskURL), !data.isEmpty {
+            memoryCache.setObject(data as NSData, forKey: key)
+            return data
         }
 
         if let existing = inFlight[url] {
             return await existing.value
         }
 
-        let task = Task<NSImage?, Never> { [session] in
+        let task = Task<Data?, Never> { [session] in
             var request = URLRequest(url: url)
             request.setValue("Tuner/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
             guard let (data, response) = try? await session.data(for: request),
                   let http = response as? HTTPURLResponse,
                   (200...299).contains(http.statusCode),
-                  let image = NSImage(data: data) else {
+                  !data.isEmpty else {
                 return nil
             }
             try? data.write(to: diskURL, options: .atomic)
-            return image
+            return data
         }
 
         inFlight[url] = task
         let result = await task.value
         inFlight[url] = nil
         if let result {
-            memoryCache.setObject(result, forKey: key)
+            memoryCache.setObject(result as NSData, forKey: key)
         }
         return result
     }
