@@ -48,6 +48,7 @@ struct SettingsView: View {
                     ForEach([
                         ("Native", ""),
                         ("IPTVSmarters", "IPTVSmartersPro"),
+                        ("TiviMate", "TiviMate/4.7.0"),
                         ("VLC", "VLC/3.0.21 LibVLC/3.0.21"),
                         ("okhttp", "okhttp/4.9.3")
                     ], id: \.0) { label, value in

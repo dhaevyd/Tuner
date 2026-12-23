@@ -192,7 +192,7 @@ final class PlayerEngine {
             preferredBackend = backend
         }
         activeBackend = preferredBackend
-        urlCandidates = item.urlCandidates
+        urlCandidates = item.urlCandidates.map(Self.strippingDefaultPort)
         urlAttemptIndex = 0
         uaCandidates = buildUserAgentCandidates(for: item, backend: activeBackend)
         uaAttemptIndex = 0
@@ -207,7 +207,7 @@ final class PlayerEngine {
         } else {
             activeBackend = preferredBackend
         }
-        urlCandidates = item.urlCandidates
+        urlCandidates = item.urlCandidates.map(Self.strippingDefaultPort)
         urlAttemptIndex = 0
         uaCandidates = buildUserAgentCandidates(for: item, backend: activeBackend)
         uaAttemptIndex = 0
@@ -594,8 +594,8 @@ final class PlayerEngine {
             result.append(ua)
         }
         let defaults: [String?] = backend == .vlc
-            ? ["IPTVSmartersPro", "VLC/3.0.21 LibVLC/3.0.21", nil]
-            : [nil, "IPTVSmartersPro", "VLC/3.0.21 LibVLC/3.0.21", "okhttp/4.9.3"]
+            ? ["IPTVSmartersPro", "TiviMate/4.7.0", "VLC/3.0.21 LibVLC/3.0.21", "Lavf/58.76.100", nil]
+            : [nil, "IPTVSmartersPro", "TiviMate/4.7.0", "VLC/3.0.21 LibVLC/3.0.21", "okhttp/4.9.3"]
         for candidate in defaults {
             if !result.contains(where: { $0 == candidate }) {
                 result.append(candidate)
@@ -637,14 +637,31 @@ final class PlayerEngine {
             guard let http = response as? HTTPURLResponse else { return nil }
             let server = http.value(forHTTPHeaderField: "Server").map { " · Server: \($0)" } ?? ""
             let contentType = http.value(forHTTPHeaderField: "Content-Type").map { " · \($0.split(separator: ";").first ?? "")" } ?? ""
+            var finalNote = ""
+            if let finalURL = http.url, finalURL.host != url.host {
+                finalNote = " → \(redactedURLString(finalURL))"
+            }
+
+            var bodySnippet = ""
+            if http.statusCode >= 400 {
+                var collected = Data()
+                for try await byte in bytes {
+                    collected.append(byte)
+                    if collected.count >= 2048 { break }
+                }
+                if let text = String(data: collected, encoding: .utf8) {
+                    bodySnippet = cleanHTMLSnippet(text, sourceURL: url)
+                }
+            }
+
             let hint: String
             switch http.statusCode {
             case 401:
                 hint = " — Credentials rejected."
             case 403:
-                hint = " — Server denied access (IP/geo lock, blocked User-Agent, or connection limit)."
+                hint = bodySnippet.isEmpty ? " — Server denied access (IP/geo lock, blocked User-Agent, or connection limit)." : " — \"\(bodySnippet)\""
             case 404:
-                hint = " — Stream not found."
+                hint = bodySnippet.isEmpty ? " — Stream not found." : " — \"\(bodySnippet)\""
             case 458:
                 hint = " — Provider reports max connections reached."
             case 502, 503, 504:
@@ -652,12 +669,46 @@ final class PlayerEngine {
             case 520...526:
                 hint = " — Cloudflare/origin error."
             default:
-                hint = ""
+                hint = bodySnippet.isEmpty ? "" : " — \"\(bodySnippet)\""
             }
-            return "HTTP \(http.statusCode)\(server)\(contentType) · \(redactedURLString(url))\(hint)"
+            return "HTTP \(http.statusCode)\(server)\(contentType) · \(redactedURLString(url))\(finalNote)\(hint)"
         } catch {
             return "Probe failed: \(error.localizedDescription) (UA: \(uaLabel))"
         }
+    }
+
+    private nonisolated static func strippingDefaultPort(_ url: URL) -> URL {
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return url }
+        let scheme = components.scheme?.lowercased()
+        if (scheme == "http" && components.port == 80) || (scheme == "https" && components.port == 443) {
+            components.port = nil
+            return components.url ?? url
+        }
+        return url
+    }
+
+    private nonisolated static func cleanHTMLSnippet(_ raw: String, sourceURL: URL) -> String {
+        var text = raw
+        if let titleRange = text.range(of: "<title[^>]*>(.*?)</title>", options: [.regularExpression, .caseInsensitive]) {
+            text = String(text[titleRange])
+        }
+        text = text.replacingOccurrences(of: "<style[\\s\\S]*?</style>", with: " ", options: [.regularExpression, .caseInsensitive])
+        text = text.replacingOccurrences(of: "<script[\\s\\S]*?</script>", with: " ", options: [.regularExpression, .caseInsensitive])
+        text = text.replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
+        text = text.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Never leak credentials if a server echoes the requested path inside its error page.
+        let parts = sourceURL.path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        if parts.count >= 3 {
+            let start = ["live", "movie", "series", "timeshift"].contains(parts[0].lowercased()) ? 1 : 0
+            if start + 1 < parts.count {
+                for secret in [parts[start], parts[start + 1]] where secret.count >= 2 {
+                    text = text.replacingOccurrences(of: secret, with: "***")
+                }
+            }
+        }
+        return String(text.prefix(160))
     }
 
     nonisolated static func redactedURLString(_ url: URL) -> String {

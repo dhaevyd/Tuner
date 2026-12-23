@@ -215,8 +215,15 @@ public struct XtreamAccount: Identifiable, Hashable, Codable, Sendable {
             while path.hasSuffix("/") {
                 path.removeLast()
             }
-            let portPart = components.port.map { ":\($0)" } ?? ""
-            return "\(scheme)://\(host)\(portPart)\(path)"
+            let lowerScheme = scheme.lowercased()
+            let portPart: String
+            if let port = components.port,
+               !((lowerScheme == "http" && port == 80) || (lowerScheme == "https" && port == 443)) {
+                portPart = ":\(port)"
+            } else {
+                portPart = ""
+            }
+            return "\(lowerScheme)://\(host)\(portPart)\(path)"
         }
 
         while value.hasSuffix("/") {

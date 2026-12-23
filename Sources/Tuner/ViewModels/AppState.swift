@@ -549,27 +549,37 @@ final class AppState {
     }
 
     func openInExternalPlayer(_ item: PlayableItem) {
-        let sanitized = item.userAgent == "Tuner/1.0 (macOS)"
-            ? PlayableItem(
-                id: item.id,
-                accountID: item.accountID,
-                title: item.title,
-                subtitle: item.subtitle,
-                streamURL: item.streamURL,
-                artworkURL: item.artworkURL,
-                kind: item.kind,
-                userAgent: "VLC/3.0.21 LibVLC/3.0.21",
-                containerExtension: item.containerExtension,
-                liveStreamID: item.liveStreamID,
-                liveChannel: item.liveChannel
-            )
-            : item
+        let cleanURL = Self.strippingDefaultPort(item.streamURL)
+        let cleanUA = item.userAgent == "Tuner/1.0 (macOS)" ? nil : item.userAgent
+        let sanitized = PlayableItem(
+            id: item.id,
+            accountID: item.accountID,
+            title: item.title,
+            subtitle: item.subtitle,
+            streamURL: cleanURL,
+            artworkURL: item.artworkURL,
+            kind: item.kind,
+            userAgent: cleanUA,
+            containerExtension: item.containerExtension,
+            liveStreamID: item.liveStreamID,
+            liveChannel: item.liveChannel
+        )
         switch ExternalPlayerLauncher.open(item: sanitized, preferred: settings.preferredExternalPlayer) {
         case .success(let player):
             bannerMessage = "Opened in \(player.displayName)."
         case .failure(let error):
             errorMessage = error.localizedDescription
         }
+    }
+
+    private static func strippingDefaultPort(_ url: URL) -> URL {
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return url }
+        let scheme = components.scheme?.lowercased()
+        if (scheme == "http" && components.port == 80) || (scheme == "https" && components.port == 443) {
+            components.port = nil
+            return components.url ?? url
+        }
+        return url
     }
 
     func openAsMPEGTSInExternalPlayer(_ item: PlayableItem) {

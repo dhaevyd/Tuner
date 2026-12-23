@@ -16,6 +16,14 @@ final class XtreamClientTests: XCTestCase {
             XtreamAccount.normalizeServerURLString("http://host.local/get.php?type=m3u_plus"),
             "http://host.local"
         )
+        XCTAssertEqual(
+            XtreamAccount.normalizeServerURLString("http://host.local:80/player_api.php"),
+            "http://host.local"
+        )
+        XCTAssertEqual(
+            XtreamAccount.normalizeServerURLString("https://host.local:443/"),
+            "https://host.local"
+        )
     }
 
     func testStreamURLBuilders() {
