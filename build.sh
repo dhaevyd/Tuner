@@ -5,7 +5,7 @@ set -euo pipefail
 # Run on macOS 14+ with Xcode Command Line Tools installed.
 
 CONFIGURATION="${1:-release}"
-ARCH_MODE="${2:-universal}"
+ARCH_MODE="${2:-x86_64}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_NAME="Tuner"
 DIST_DIR="$SCRIPT_DIR/dist"
@@ -18,6 +18,9 @@ ARCH_ARGS=()
 if [[ "$ARCH_MODE" == "universal" ]]; then
   ARCH_ARGS=(--arch arm64 --arch x86_64)
   echo "▸ Building ${APP_NAME} (${CONFIGURATION}, universal arm64 + x86_64)..."
+elif [[ "$ARCH_MODE" == "x86_64" ]]; then
+  ARCH_ARGS=(--arch x86_64)
+  echo "▸ Building ${APP_NAME} (${CONFIGURATION}, Intel x86_64)..."
 else
   echo "▸ Building ${APP_NAME} (${CONFIGURATION}, native arch)..."
 fi

@@ -21,10 +21,10 @@ jobs:
       - name: Run unit tests
         run: swift test
 
-      - name: Build Universal Tuner.app (arm64 + x86_64)
+      - name: Build Intel Tuner.app (x86_64)
         run: |
           chmod +x build.sh
-          ./build.sh release universal
+          ./build.sh release x86_64
           lipo -info dist/Tuner.app/Contents/MacOS/Tuner
 
       - name: Archive app bundle
