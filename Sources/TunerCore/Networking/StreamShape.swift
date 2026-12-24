@@ -61,6 +61,41 @@ public struct AccountStreamShapeMemory: Codable, Hashable, Sendable {
     }
 }
 
+public struct StreamCandidatePosition: Equatable, Sendable {
+    public let urlIndex: Int
+    public let uaIndex: Int
+
+    public init(urlIndex: Int, uaIndex: Int) {
+        self.urlIndex = urlIndex
+        self.uaIndex = uaIndex
+    }
+}
+
+public enum StreamCandidateRotator {
+    /// Advances to the next `(urlIndex, uaIndex)` candidate pair. URL candidates are
+    /// exhausted first, then the User-Agent advances and the URL index wraps to zero.
+    /// Only after every pair has been tried does the rotation wrap back to `(0, 0)`.
+    public static func nextCandidateIndices(
+        urlIndex: Int,
+        urlCount: Int,
+        uaIndex: Int,
+        uaCount: Int
+    ) -> StreamCandidatePosition {
+        guard urlCount > 0, uaCount > 0 else {
+            return StreamCandidatePosition(urlIndex: 0, uaIndex: 0)
+        }
+        let clampedURL = min(max(urlIndex, 0), urlCount - 1)
+        let clampedUA = min(max(uaIndex, 0), uaCount - 1)
+        if clampedURL + 1 < urlCount {
+            return StreamCandidatePosition(urlIndex: clampedURL + 1, uaIndex: clampedUA)
+        }
+        if clampedUA + 1 < uaCount {
+            return StreamCandidatePosition(urlIndex: 0, uaIndex: clampedUA + 1)
+        }
+        return StreamCandidatePosition(urlIndex: 0, uaIndex: 0)
+    }
+}
+
 public enum StreamShapeClassifier {
     /// Classifies a candidate URL by its path shape. Non-HTTP(S) URLs return nil.
     public static func classify(_ url: URL) -> StreamShape? {

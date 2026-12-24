@@ -260,6 +260,7 @@ final class AppState {
     @ObservationIgnored private var mainWindows: [WeakMainWindow] = []
     @ObservationIgnored private var previousLiveChannelID: String?
     @ObservationIgnored private var streamShapeMemory: [UUID: AccountStreamShapeMemory] = [:]
+    @ObservationIgnored private var lastConnectionStatusCheck: [UUID: Date] = [:]
     @ObservationIgnored private var catalogCachedSavedAt: [UUID: Date] = [:]
     @ObservationIgnored private var liveSearchDebounceTask: Task<Void, Never>?
     @ObservationIgnored private var moviesSearchDebounceTask: Task<Void, Never>?
@@ -402,6 +403,18 @@ final class AppState {
         }
         playerEngine.onRememberedShapeFailed = { [weak self] accountID, isLive, shape in
             self?.recordRememberedShapeFailure(accountID: accountID, isLive: isLive, shape: shape)
+        }
+        playerEngine.onStreamShapeCleared = { [weak self] accountID, isLive, shape, reason in
+            self?.clearRememberedShapeIfMatches(
+                accountID: accountID,
+                isLive: isLive,
+                shape: shape,
+                reason: reason
+            )
+        }
+        playerEngine.connectionStatusProvider = { [weak self] accountID in
+            guard let self else { return nil }
+            return await self.checkConnectionStatus(accountID: accountID)
         }
         recordingExportManager.deleteOriginalPreference = { [weak self] in
             self?.settings.deleteOriginalTSAfterMP4Conversion ?? false
@@ -2610,6 +2623,69 @@ final class AppState {
         PlaybackLog.shared.log(
             "remembered stream shape cleared account=\(accountID.uuidString) reason=\(reason)"
         )
+    }
+
+    private func clearRememberedShapeIfMatches(
+        accountID: UUID,
+        isLive: Bool,
+        shape: StreamShape,
+        reason: String
+    ) {
+        guard var memory = streamShapeMemory[accountID] else { return }
+        let current = isLive ? memory.live : memory.vod
+        guard let current, current.shape == shape else { return }
+        if isLive {
+            memory.live = nil
+        } else {
+            memory.vod = nil
+        }
+        streamShapeMemory[accountID] = memory
+        store.saveStreamShapes(streamShapeMemory)
+        PlaybackLog.shared.log(
+            "remembered stream shape cleared account=\(accountID.uuidString) "
+            + "kind=\(isLive ? "live" : "vod") reason=\(reason)"
+        )
+    }
+
+    /// Lightweight metadata-only check (`player_api.php`) used to distinguish a busy
+    /// one-connection account from an unstable stream. Throttled per account.
+    private func checkConnectionStatus(
+        accountID: UUID
+    ) async -> (activeConnections: Int, maxConnections: Int)? {
+        let now = Date()
+        if let last = lastConnectionStatusCheck[accountID],
+           now.timeIntervalSince(last) < 15 {
+            return nil
+        }
+        guard let account = accounts.first(where: { $0.id == accountID }),
+              let baseURL = account.baseURL,
+              let password = KeychainStore.loadPassword(accountID: accountID) else {
+            return nil
+        }
+        lastConnectionStatusCheck[accountID] = now
+        do {
+            let info = try await xtreamClient.authenticate(
+                baseURL: baseURL,
+                username: account.username,
+                password: password,
+                userAgent: account.userAgent ?? settings.defaultUserAgent
+            )
+            if Task.isCancelled { return nil }
+            if let idx = accounts.firstIndex(where: { $0.id == accountID }),
+               accounts[idx].accountInfo != info {
+                accounts[idx].accountInfo = info
+            }
+            PlaybackLog.shared.log(
+                "connection status checked active=\(info.activeConnections) "
+                + "max=\(info.maxConnections) account=\(accountID.uuidString)"
+            )
+            return (info.activeConnections, info.maxConnections)
+        } catch {
+            if !Task.isCancelled {
+                PlaybackLog.shared.log("connection status check failed account=\(accountID.uuidString)")
+            }
+            return nil
+        }
     }
 
     private func clearRememberedUserAgents(reason: String) {

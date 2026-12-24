@@ -333,11 +333,22 @@ final class PlayerEngine {
     var rememberedShapeProvider: ((UUID, Bool) -> RememberedStreamShape?)?
     var onStreamShapeSucceeded: ((UUID, Bool, StreamShape, String?) -> Void)?
     var onRememberedShapeFailed: ((UUID, Bool, StreamShape) -> Void)?
+    var onStreamShapeCleared: ((UUID, Bool, StreamShape, String) -> Void)?
+    var connectionStatusProvider: (@MainActor (UUID) async -> (activeConnections: Int, maxConnections: Int)?)?
     @ObservationIgnored private var rememberedShape: RememberedStreamShape?
     @ObservationIgnored private var activeAttemptURL: URL?
     @ObservationIgnored private var activeAttemptUserAgent: String?
     @ObservationIgnored private var didRememberShapeForAttempt = false
     @ObservationIgnored private var didReportRememberedFailureForAttempt = false
+
+    // Live drop / candidate rotation / initial buffer fill tracking.
+    @ObservationIgnored private var connectionStatusTask: Task<Void, Never>?
+    @ObservationIgnored private var currentAttemptPlayingStartedAt: Date?
+    @ObservationIgnored private var shortLiveDropsThisItem = 0
+    @ObservationIgnored private var consecutiveShortDropsOnCurrentCandidate = 0
+    @ObservationIgnored private var didNoteLiveDropForAttempt = false
+    @ObservationIgnored private var didReportRememberedShapeShortDropForTune = false
+    @ObservationIgnored private var hasCompletedInitialVLCBuffer = false
     @ObservationIgnored private nonisolated(unsafe) var rememberShapeTask: Task<Void, Never>?
 
     // Network loss debounce
@@ -1055,6 +1066,11 @@ final class PlayerEngine {
         currentResumeSeconds = (seconds ?? 0) > 5 ? seconds : nil
         reconnectAttempt = 0
         didReportRememberedFailureForAttempt = false
+        didReportRememberedShapeShortDropForTune = false
+        shortLiveDropsThisItem = 0
+        consecutiveShortDropsOnCurrentCandidate = 0
+        connectionStatusTask?.cancel()
+        connectionStatusTask = nil
         isWaitingForNetwork = false
         isReconnecting = false
         statusMessage = nil
@@ -1091,6 +1107,11 @@ final class PlayerEngine {
         }
         reconnectAttempt = 0
         didReportRememberedFailureForAttempt = false
+        didReportRememberedShapeShortDropForTune = false
+        shortLiveDropsThisItem = 0
+        consecutiveShortDropsOnCurrentCandidate = 0
+        connectionStatusTask?.cancel()
+        connectionStatusTask = nil
         isWaitingForNetwork = false
         isReconnecting = false
         statusMessage = nil
@@ -1119,6 +1140,13 @@ final class PlayerEngine {
         reportProgressIfNeeded(force: true)
         startupBudgetTask?.cancel()
         startupBudgetTask = nil
+        connectionStatusTask?.cancel()
+        connectionStatusTask = nil
+        shortLiveDropsThisItem = 0
+        consecutiveShortDropsOnCurrentCandidate = 0
+        didNoteLiveDropForAttempt = false
+        currentAttemptPlayingStartedAt = nil
+        hasCompletedInitialVLCBuffer = false
         stopBothEngines()
         currentItem = nil
         currentResumeSeconds = nil
@@ -1222,6 +1250,11 @@ final class PlayerEngine {
         uaAttemptIndex = 0
         reconnectAttempt = 0
         didReportRememberedFailureForAttempt = false
+        didReportRememberedShapeShortDropForTune = false
+        shortLiveDropsThisItem = 0
+        consecutiveShortDropsOnCurrentCandidate = 0
+        connectionStatusTask?.cancel()
+        connectionStatusTask = nil
         currentResumeSeconds = nil
         currentTime = 0
         lastErrorDetail = nil
@@ -1494,6 +1527,8 @@ final class PlayerEngine {
         vlcStallStartedDate = nil
         vlcStallBaselinePictures = nil
         vlcStallBaselineBytes = nil
+        hasCompletedInitialVLCBuffer = false
+        currentAttemptPlayingStartedAt = nil
         avStallDetected = false
         vlcAttemptDidProgress = false
         hasObservedVLCTimeAdvance = false
@@ -1604,6 +1639,11 @@ final class PlayerEngine {
         activeURLLabel = Self.redactedURLString(targetURL)
         activeUserAgentLabel = Self.userAgentLogLabel(chosenUA)
         didPlayCurrentAttempt = false
+        currentAttemptPlayingStartedAt = nil
+        didNoteLiveDropForAttempt = false
+        hasCompletedInitialVLCBuffer = false
+        connectionStatusTask?.cancel()
+        connectionStatusTask = nil
         vlcStallActive = false
         vlcStallStartedDate = nil
         vlcStallCount = 0
@@ -1631,6 +1671,9 @@ final class PlayerEngine {
         activeAttemptURL = url
         activeAttemptUserAgent = userAgent
         didRememberShapeForAttempt = false
+        currentAttemptPlayingStartedAt = nil
+        didNoteLiveDropForAttempt = false
+        hasCompletedInitialVLCBuffer = false
         lastAttemptLaunchDate = Date()
         lastAttemptProgressDate = Date()
         lastVLCByteActivityDate = Date()
@@ -1882,7 +1925,9 @@ final class PlayerEngine {
     }
 
     private func handleVLCBufferingComplete() {
-        guard status == .buffering, didPlayCurrentAttempt else { return }
+        guard didPlayCurrentAttempt else { return }
+        hasCompletedInitialVLCBuffer = true
+        guard status == .buffering else { return }
         if vlcStallActive {
             logVLCStallRecovered(reason: "buffering complete")
         }
@@ -1894,12 +1939,24 @@ final class PlayerEngine {
     }
 
     private func handleVLCBufferingInProgress(_ progress: Float) {
+        let now = Date()
+        if didPlayCurrentAttempt, !hasCompletedInitialVLCBuffer,
+           let startedAt = currentAttemptPlayingStartedAt,
+           now.timeIntervalSince(startedAt) <= 6.0 {
+            PlaybackLog.shared.log(
+                "initial buffer fill progress=\(String(format: "%.2f", progress)) status=\(status.logName)"
+            )
+            if status != .buffering {
+                status = .buffering
+            }
+            return
+        }
         if status == .playing {
             if !vlcStallActive {
                 PlaybackLog.shared.log("buffering start progress=\(String(format: "%.2f", progress)) status=playing")
                 beginVLCStall(
                     reason: "buffering progress \(String(format: "%.2f", progress))",
-                    secondsWithoutPictures: Date().timeIntervalSince(lastVLCAdvanceDate)
+                    secondsWithoutPictures: now.timeIntervalSince(lastVLCAdvanceDate)
                 )
                 status = .buffering
             }
@@ -1912,7 +1969,7 @@ final class PlayerEngine {
         if didPlayCurrentAttempt && !vlcStallActive {
             beginVLCStall(
                 reason: "buffering progress \(String(format: "%.2f", progress))",
-                secondsWithoutPictures: Date().timeIntervalSince(lastVLCAdvanceDate)
+                secondsWithoutPictures: now.timeIntervalSince(lastVLCAdvanceDate)
             )
         }
     }
@@ -1955,6 +2012,9 @@ final class PlayerEngine {
 
     private func handleVLCPlaying(item: PlayableItem) {
         didPlayCurrentAttempt = true
+        if currentAttemptPlayingStartedAt == nil {
+            currentAttemptPlayingStartedAt = Date()
+        }
         vlcAttemptDidProgress = true
         noteAttemptProgress()
         isReconnecting = false
@@ -1983,12 +2043,26 @@ final class PlayerEngine {
     private func scheduleStableReconnectReset(item: PlayableItem) {
         playingStableTask?.cancel()
         let myAttempt = attemptID
-        guard reconnectAttempt > 0 else { return }
+        guard reconnectAttempt > 0 || consecutiveShortDropsOnCurrentCandidate > 0 else { return }
         playingStableTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 15_000_000_000)
             guard let self, !Task.isCancelled, self.attemptID == myAttempt,
                   self.status == .playing, self.currentItem?.id == item.id else { return }
-            self.reconnectAttempt = 0
+            if self.reconnectAttempt > 0 {
+                self.reconnectAttempt = 0
+            }
+            guard self.consecutiveShortDropsOnCurrentCandidate > 0 else { return }
+            let played = self.currentAttemptPlayingStartedAt.map { Date().timeIntervalSince($0) } ?? 15
+            let remaining = max(0, 30 - played)
+            if remaining > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
+                guard !Task.isCancelled, self.attemptID == myAttempt,
+                      self.status == .playing, self.currentItem?.id == item.id else { return }
+            }
+            if self.consecutiveShortDropsOnCurrentCandidate > 0 {
+                self.consecutiveShortDropsOnCurrentCandidate = 0
+                PlaybackLog.shared.log("short drop streak reset after stable playback item=\(item.id)")
+            }
         }
     }
 
@@ -2025,6 +2099,7 @@ final class PlayerEngine {
 
     private func handleVLCStoppedAfterPlayback(item: PlayableItem) {
         if item.isLive {
+            noteLiveDropBeforeReconnect(for: item)
             if !attemptReconnect(for: item, reason: "Live stream ended — reconnecting…") {
                 failPlayback(message: "Live stream ended.", item: item)
             }
@@ -2130,9 +2205,86 @@ final class PlayerEngine {
         isReconnecting = false
         isAdvancingFallback = false
         statusMessage = nil
+        let myAttempt = attemptID
         stopBothEngines()
         failPlayback(message: "Stream is unstable — stopped after repeated reconnects.", item: item)
+        if item.isLive, isSingleConnectionAccount {
+            scheduleConnectionContentionCheck(
+                for: item,
+                myAttempt: myAttempt,
+                priorReconnects: 6,
+                afterCap: true
+            )
+        }
         return true
+    }
+
+    private func noteLiveDropBeforeReconnect(for item: PlayableItem) {
+        guard item.isLive, didPlayCurrentAttempt, !didNoteLiveDropForAttempt else { return }
+        didNoteLiveDropForAttempt = true
+        guard let startedAt = currentAttemptPlayingStartedAt else { return }
+        let played = Date().timeIntervalSince(startedAt)
+        guard played < 25.0 else { return }
+        shortLiveDropsThisItem += 1
+        consecutiveShortDropsOnCurrentCandidate += 1
+        PlaybackLog.shared.log(
+            "live short drop played=\(String(format: "%.1f", played))s "
+            + "consecutive=\(consecutiveShortDropsOnCurrentCandidate) session=\(shortLiveDropsThisItem) "
+            + "urlIndex=\(urlAttemptIndex) ua=\(Self.userAgentLogLabel(activeAttemptUserAgent)) "
+            + "url=\(activeURLLabel)"
+        )
+        invalidateUnstableRememberedShapeIfNeeded(for: item)
+        if consecutiveShortDropsOnCurrentCandidate >= 2 {
+            rotateCandidateAfterRepeatedShortDrops(for: item)
+        }
+    }
+
+    private func invalidateUnstableRememberedShapeIfNeeded(for item: PlayableItem) {
+        guard isRememberedShapeEligible(item),
+              let url = activeAttemptURL,
+              let shape = StreamShapeClassifier.classify(url) else { return }
+        if didRememberShapeForAttempt {
+            didRememberShapeForAttempt = false
+            if let remembered = rememberedShape, remembered.shape == shape {
+                rememberedShape = nil
+            }
+            onStreamShapeCleared?(item.accountID, item.isLive, shape, "short drop")
+            PlaybackLog.shared.log(
+                "remembered stream shape invalidated shape=\(shape.label) "
+                + "kind=\(item.isLive ? "live" : "vod") reason=short drop"
+            )
+            return
+        }
+        guard !didReportRememberedShapeShortDropForTune else { return }
+        guard let remembered = rememberedShape, remembered.shape == shape else { return }
+        didReportRememberedShapeShortDropForTune = true
+        onRememberedShapeFailed?(item.accountID, item.isLive, shape)
+        PlaybackLog.shared.log(
+            "remembered stream shape failure after short drop shape=\(shape.label) "
+            + "kind=\(item.isLive ? "live" : "vod")"
+        )
+    }
+
+    private func rotateCandidateAfterRepeatedShortDrops(for item: PlayableItem) {
+        guard !urlCandidates.isEmpty, !uaCandidates.isEmpty else { return }
+        let next = StreamCandidateRotator.nextCandidateIndices(
+            urlIndex: urlAttemptIndex,
+            urlCount: urlCandidates.count,
+            uaIndex: uaAttemptIndex,
+            uaCount: uaCandidates.count
+        )
+        guard next.urlIndex != urlAttemptIndex || next.uaIndex != uaAttemptIndex else { return }
+        urlAttemptIndex = next.urlIndex
+        uaAttemptIndex = next.uaIndex
+        consecutiveShortDropsOnCurrentCandidate = 0
+        let nextURL = urlCandidates[min(urlAttemptIndex, urlCandidates.count - 1)]
+        let nextUA = uaAttemptIndex < uaCandidates.count ? uaCandidates[uaAttemptIndex] : nil
+        let nextLabel = Self.redactedURLString(nextURL)
+        PlaybackLog.shared.log(
+            "rotating candidate after repeated short drops urlIndex=\(urlAttemptIndex) "
+            + "ua=\(Self.userAgentLogLabel(nextUA)) url=\(nextLabel)"
+        )
+        statusMessage = sanitized("Stream dropped repeatedly — trying alternate path…")
     }
 
     private func attemptReconnect(for item: PlayableItem, reason: String) -> Bool {
@@ -2181,7 +2333,66 @@ final class PlayerEngine {
             }
             self.startCurrentAttempt(item: item)
         }
+        if item.isLive, isSingleConnectionAccount, shortLiveDropsThisItem >= 2 {
+            scheduleConnectionContentionCheck(
+                for: item,
+                myAttempt: myAttempt,
+                priorReconnects: priorReconnects,
+                afterCap: false
+            )
+        }
         return true
+    }
+
+    private func scheduleConnectionContentionCheck(
+        for item: PlayableItem,
+        myAttempt: Int,
+        priorReconnects: Int,
+        afterCap: Bool
+    ) {
+        guard item.isLive, isSingleConnectionAccount,
+              let provider = connectionStatusProvider else { return }
+        let accountID = item.accountID
+        let itemID = item.id
+        connectionStatusTask?.cancel()
+        connectionStatusTask = Task { @MainActor [weak self] in
+            // Wait briefly so our own freshly closed stream is not counted as another device.
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard let self, !Task.isCancelled,
+                  self.attemptID == myAttempt,
+                  self.currentItem?.id == itemID else { return }
+            if !afterCap, !self.isReconnecting { return }
+            guard let status = await provider(accountID) else { return }
+            guard !Task.isCancelled,
+                  self.attemptID == myAttempt,
+                  self.currentItem?.id == itemID else { return }
+            if !afterCap, !self.isReconnecting { return }
+            guard status.maxConnections > 0,
+                  status.activeConnections >= status.maxConnections else { return }
+            let message = "Connection limit reached (\(status.activeConnections)/\(status.maxConnections) active) — another device may be using this account."
+            PlaybackLog.shared.log(
+                "connection contention detected active=\(status.activeConnections) "
+                + "max=\(status.maxConnections) account=\(accountID.uuidString)"
+            )
+            let safeMessage = self.sanitized(message)
+            if afterCap {
+                if case .failed = self.status {
+                    self.status = .failed(safeMessage)
+                } else {
+                    self.statusMessage = safeMessage
+                }
+                return
+            }
+            self.statusMessage = safeMessage
+            let shouldStopFighting = self.reconnectAttempt >= 2 || priorReconnects >= 2
+            if shouldStopFighting {
+                self.reconnectTask?.cancel()
+                self.reconnectTask = nil
+                self.isAdvancingFallback = false
+                self.isReconnecting = false
+                self.failPlayback(message: message, item: item, skipFailureProbe: true)
+            }
+        }
     }
 
     private func refreshVLCTracks() {
@@ -2255,6 +2466,7 @@ final class PlayerEngine {
                       self.currentAVPlayerItem === playerItem,
                       let finished = self.currentItem else { return }
                 if finished.isLive {
+                    self.noteLiveDropBeforeReconnect(for: finished)
                     if !self.attemptReconnect(for: finished, reason: "Live stream ended — reconnecting…") {
                         self.failPlayback(message: "Live stream ended unexpectedly.", item: finished)
                     }
@@ -2333,6 +2545,9 @@ final class PlayerEngine {
         }
         let detail = error.map { PlaybackLogSanitizer.errorSummary(domain: $0.domain, code: $0.code) }
         if didPlayCurrentAttempt {
+            if item.isLive {
+                noteLiveDropBeforeReconnect(for: item)
+            }
             let reason = item.isLive ? "Live stream interrupted — reconnecting…" : "Connection dropped — resuming…"
             if !attemptReconnect(for: item, reason: reason) {
                 failPlayback(message: "Playback stopped unexpectedly.", item: item, detail: detail)
@@ -2346,7 +2561,12 @@ final class PlayerEngine {
         }
     }
 
-    private func failPlayback(message: String, item: PlayableItem, detail: String? = nil) {
+    private func failPlayback(
+        message: String,
+        item: PlayableItem,
+        detail: String? = nil,
+        skipFailureProbe: Bool = false
+    ) {
         if let detail { lastErrorDetail = sanitized(detail) }
         cancelStartupBudget()
         statusMessage = nil
@@ -2359,6 +2579,7 @@ final class PlayerEngine {
             "final failure message=\(safeMessage) item=\(item.id) url=\(activeURLLabel) "
             + "detail=\(detail == nil ? "none" : "present")"
         )
+        guard !skipFailureProbe else { return }
         let primaryURL = urlCandidates.first ?? item.streamURL
         runFailureProbe(for: item, url: primaryURL, userAgent: uaCandidates.first ?? nil)
     }
@@ -2413,6 +2634,9 @@ final class PlayerEngine {
                     enterWaitingForNetwork()
                     return
                 }
+                if item.isLive {
+                    noteLiveDropBeforeReconnect(for: item)
+                }
                 let reason = item.isLive ? "Stream interrupted — reconnecting…" : "Connection dropped — resuming…"
                 if attemptReconnect(for: item, reason: reason) { return }
                 failPlayback(message: "Playback stopped unexpectedly.", item: item, detail: safeDetail)
@@ -2435,6 +2659,9 @@ final class PlayerEngine {
     private func markAVPlaybackStarted() {
         guard !isWaitingForNetwork else { return }
         didPlayCurrentAttempt = true
+        if currentAttemptPlayingStartedAt == nil {
+            currentAttemptPlayingStartedAt = Date()
+        }
         isReconnecting = false
         lastErrorDetail = nil
         statusMessage = nil
@@ -2447,6 +2674,9 @@ final class PlayerEngine {
             pendingVideoOutputVerification = false
             captureVideoOutputBaselines()
             scheduleVideoOutputCheck(reason: "playback started after view move")
+        }
+        if let item = currentItem {
+            scheduleStableReconnectReset(item: item)
         }
         scheduleRememberShapeAfterPlayback()
     }
@@ -2535,6 +2765,7 @@ final class PlayerEngine {
     private func tryAdvanceFallback(for item: PlayableItem) -> Bool {
         if urlAttemptIndex + 1 < urlCandidates.count {
             urlAttemptIndex += 1
+            consecutiveShortDropsOnCurrentCandidate = 0
             let nextLabel = Self.redactedURLString(urlCandidates[urlAttemptIndex])
             status = .buffering
             statusMessage = sanitized("Trying alternate path: \(nextLabel)…")
@@ -2547,6 +2778,7 @@ final class PlayerEngine {
         if uaAttemptIndex + 1 < uaCandidates.count {
             uaAttemptIndex += 1
             urlAttemptIndex = 0
+            consecutiveShortDropsOnCurrentCandidate = 0
             let nextUA = Self.userAgentLogLabel(uaCandidates[uaAttemptIndex])
             status = .buffering
             statusMessage = sanitized("Retrying stream shapes with UA: \(nextUA)…")
@@ -3023,10 +3255,11 @@ final class PlayerEngine {
             clearVLCStallState()
             return
         }
-        guard status == .playing || (status == .buffering && vlcStallActive) else { return }
+        let isInitialBuffer = status == .buffering && didPlayCurrentAttempt && !hasCompletedInitialVLCBuffer
+        guard status == .playing || (status == .buffering && (vlcStallActive || isInitialBuffer)) else { return }
         // Only treat playback as stalled when VLC is actually in its playing state.
         guard vlcPlayer.state == .playing, vlcPlayer.isPlaying, vlcPlayer.rate > 0 else {
-            if vlcStallActive, status == .buffering,
+            if (vlcStallActive || isInitialBuffer), status == .buffering,
                vlcPlayer.state != .paused, vlcPlayer.state != .stopped, vlcPlayer.state != .error {
                 handleVLCStallTimers(item: item, now: now)
                 return
@@ -3038,7 +3271,7 @@ final class PlayerEngine {
         // Run picture/byte based stall detection once this attempt has shown either a clock,
         // pictures, or an active buffering stall. Live streams whose `time` stays 0 still
         // detect genuine freezes and still exit `.buffering` instead of getting stuck.
-        guard hasObservedVLCTimeAdvance || hasObservedVLCVideoAdvance || vlcStallActive else { return }
+        guard hasObservedVLCTimeAdvance || hasObservedVLCVideoAdvance || vlcStallActive || isInitialBuffer else { return }
         // Ignore the final seconds of VOD while audio drains after the last picture.
         if !item.isLive, let playbackTime, playbackTime > 0, duration > 0, playbackTime >= duration - 2 {
             lastVLCAdvanceDate = now
@@ -3092,6 +3325,15 @@ final class PlayerEngine {
         }
         guard advanced else { return false }
         noteAttemptProgress()
+        if !hasCompletedInitialVLCBuffer, didPlayCurrentAttempt,
+           let startedAt = currentAttemptPlayingStartedAt,
+           now.timeIntervalSince(startedAt) >= 3.0 {
+            hasCompletedInitialVLCBuffer = true
+            if status == .buffering && !vlcStallActive {
+                status = .playing
+                PlaybackLog.shared.log("initial buffer complete reason=media advance")
+            }
+        }
         recoverVLCStallIfNeeded(reason: "media advanced")
         lastVLCPlaybackPosition = playbackTime
         return true
@@ -3105,6 +3347,27 @@ final class PlayerEngine {
             )
             beginVLCStall(reason: "no picture/clock advance", secondsWithoutPictures: seconds)
             status = .buffering
+            return
+        }
+        let isInitialBuffer = status == .buffering && didPlayCurrentAttempt && !hasCompletedInitialVLCBuffer
+        if isInitialBuffer {
+            let lastFlow = max(lastVLCAdvanceDate, lastVLCByteActivityDate)
+            let noFlowSeconds = now.timeIntervalSince(lastFlow)
+            let graceExpired = currentAttemptPlayingStartedAt.map { now.timeIntervalSince($0) >= 6.0 } ?? true
+            guard graceExpired, noFlowSeconds >= 15.0 else { return }
+            let stats = vlcPlayer.media?.statistics
+            let pictures = stats?.displayedPictures ?? 0
+            let bytes = (stats?.readBytes ?? 0) &+ (stats?.demuxReadBytes ?? 0)
+            let picturesDelta = pictures >= (vlcStallBaselinePictures ?? 0) ? pictures - (vlcStallBaselinePictures ?? 0) : 0
+            let bytesDelta = bytes >= (vlcStallBaselineBytes ?? 0) ? bytes - (vlcStallBaselineBytes ?? 0) : 0
+            PlaybackLog.shared.log(
+                "initial buffering escalation no pictures/bytes for \(String(format: "%.1f", noFlowSeconds))s "
+                + "picturesDelta=\(picturesDelta) bytesDelta=\(bytesDelta)"
+            )
+            clearVLCStallState()
+            if !attemptReconnect(for: item, reason: "Playback stalled — reconnecting…") {
+                failPlayback(message: "Playback stalled.", item: item)
+            }
             return
         }
         guard vlcStallActive else { return }
