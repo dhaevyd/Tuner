@@ -99,7 +99,6 @@ struct PlayerStageView: View {
     @State private var showStats = false
     @State private var showRecordPopover = false
     @State private var isScrubbing = false
-    @State private var scrubTime: TimeInterval = 0
 
     private var engine: PlayerEngine { state.playerEngine }
     private var isSurfaceOwner: Bool {
@@ -234,19 +233,8 @@ struct PlayerStageView: View {
                     .id(osd.id)
                 }
 
-                if isSurfaceOwner,
-                   !isCompact,
-                   let nextEp = upcomingNextEpisode(for: item) {
-                    VStack {
-                        Spacer()
-                        HStack {
-                            Spacer()
-                            upNextCard(episode: nextEp, remaining: max(0, engine.duration - engine.currentTime))
-                                .padding(.trailing, 18)
-                                .padding(.bottom, shouldDisplayHUD ? 86 : 22)
-                        }
-                    }
-                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                if isSurfaceOwner, !isCompact {
+                    UpNextOverlay(item: item, bottomPadding: shouldDisplayHUD ? 86 : 22)
                 }
 
                 if isSurfaceOwner {
@@ -357,9 +345,19 @@ struct PlayerStageView: View {
                 Text(engine.status == .loading ? "Tuning \(item.title)…" : "Buffering…")
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.85))
+                if let statusMessage = engine.statusMessage, !statusMessage.isEmpty {
+                    Text(statusMessage)
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.75))
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 360)
+                }
             }
             .padding(18)
             .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+
+        case .ended:
+            PlaybackEndedOverlay(item: item)
 
         case .failed(let message):
             VStack(spacing: 12) {
@@ -613,40 +611,7 @@ struct PlayerStageView: View {
 
             // Bottom transport bar
             VStack(spacing: 8) {
-                if engine.isSeekable && engine.duration > 0 {
-                    HStack(spacing: 8) {
-                        Text(formatTime(isScrubbing ? scrubTime : engine.currentTime))
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.white.opacity(0.85))
-                            .frame(minWidth: 42, alignment: .trailing)
-                        Slider(
-                            value: Binding(
-                                get: { isScrubbing ? scrubTime : min(engine.duration, max(0, engine.currentTime)) },
-                                set: { newVal in
-                                    scrubTime = newVal
-                                    if !isScrubbing {
-                                        engine.seek(to: newVal)
-                                    }
-                                }
-                            ),
-                            in: 0...max(1, engine.duration),
-                            onEditingChanged: { editing in
-                                if editing {
-                                    scrubTime = engine.currentTime
-                                    isScrubbing = true
-                                } else {
-                                    engine.seek(to: scrubTime)
-                                    isScrubbing = false
-                                }
-                            }
-                        )
-                        .tint(.accentColor)
-                        Text(formatTime(engine.duration))
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.white.opacity(0.85))
-                            .frame(minWidth: 42, alignment: .leading)
-                    }
-                }
+                PlaybackScrubberRow(engine: engine, isScrubbing: $isScrubbing)
 
                 HStack(spacing: 12) {
                     if item.isLive && !isCompact {
@@ -992,70 +957,6 @@ struct PlayerStageView: View {
         }
     }
 
-    private func upcomingNextEpisode(for item: PlayableItem) -> VODEpisode? {
-        guard state.settings.autoPlayNextEpisode,
-              item.kind == .series,
-              state.dismissedUpNextEpisodeID != item.id,
-              engine.duration > 60,
-              engine.currentTime >= engine.duration - 25 else {
-            return nil
-        }
-        return state.nextEpisodeForCurrentPlayback()
-    }
-
-    private func upNextCard(episode: VODEpisode, remaining: TimeInterval) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("UP NEXT IN \(max(1, Int(remaining.rounded())))s")
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button {
-                    if let currentID = engine.currentItem?.id {
-                        state.dismissUpNext(forEpisodeID: currentID)
-                    }
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-            }
-
-            Text("\(episode.codeLabel) · \(episode.title)")
-                .font(.callout.weight(.semibold))
-                .foregroundStyle(.white)
-                .lineLimit(2)
-
-            HStack(spacing: 8) {
-                Button {
-                    state.playNextEpisode(episode)
-                } label: {
-                    Label("Play Next", systemImage: "play.fill")
-                        .font(.caption.weight(.semibold))
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-
-                Button("Cancel") {
-                    if let currentID = engine.currentItem?.id {
-                        state.dismissUpNext(forEpisodeID: currentID)
-                    }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
-        }
-        .padding(14)
-        .frame(width: 270)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(.white.opacity(0.18), lineWidth: 1)
-        )
-        .shadow(color: .black.opacity(0.55), radius: 16, y: 8)
-    }
-
     private func showTapFeedback(icon: String) {
         tapFeedbackTask?.cancel()
         withAnimation(.easeOut(duration: 0.14)) {
@@ -1127,6 +1028,184 @@ struct PlayerStageView: View {
             return String(format: "%d:%02d:%02d", h, m, s)
         }
         return String(format: "%d:%02d", m, s)
+    }
+}
+
+private struct PlaybackScrubberRow: View {
+    let engine: PlayerEngine
+    @Binding var isScrubbing: Bool
+    @State private var scrubTime: TimeInterval = 0
+
+    var body: some View {
+        if engine.isSeekable && engine.duration > 0 {
+            HStack(spacing: 8) {
+                Text(formatTime(isScrubbing ? scrubTime : engine.currentTime))
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .frame(minWidth: 42, alignment: .trailing)
+                Slider(
+                    value: Binding(
+                        get: { isScrubbing ? scrubTime : min(engine.duration, max(0, engine.currentTime)) },
+                        set: { newVal in
+                            scrubTime = newVal
+                            if !isScrubbing {
+                                engine.seek(to: newVal)
+                            }
+                        }
+                    ),
+                    in: 0...max(1, engine.duration),
+                    onEditingChanged: { editing in
+                        if editing {
+                            scrubTime = engine.currentTime
+                            isScrubbing = true
+                        } else {
+                            engine.seek(to: scrubTime)
+                            isScrubbing = false
+                        }
+                    }
+                )
+                .tint(.accentColor)
+                Text(formatTime(engine.duration))
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .frame(minWidth: 42, alignment: .leading)
+            }
+        }
+    }
+
+    private func formatTime(_ seconds: TimeInterval) -> String {
+        guard seconds.isFinite && seconds >= 0 else { return "0:00" }
+        let total = Int(seconds)
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        if h > 0 {
+            return String(format: "%d:%02d:%02d", h, m, s)
+        }
+        return String(format: "%d:%02d", m, s)
+    }
+}
+
+private struct UpNextOverlay: View {
+    @Environment(AppState.self) private var state
+    let item: PlayableItem
+    let bottomPadding: CGFloat
+    private var engine: PlayerEngine { state.playerEngine }
+
+    var body: some View {
+        if let nextEp = upcomingNextEpisode(for: item) {
+            VStack {
+                Spacer()
+                HStack {
+                    Spacer()
+                    upNextCard(episode: nextEp, remaining: max(0, engine.duration - engine.currentTime))
+                        .padding(.trailing, 18)
+                        .padding(.bottom, bottomPadding)
+                }
+            }
+            .transition(.move(edge: .trailing).combined(with: .opacity))
+        }
+    }
+
+    private func upcomingNextEpisode(for item: PlayableItem) -> VODEpisode? {
+        guard state.settings.autoPlayNextEpisode,
+              item.kind == .series,
+              state.dismissedUpNextEpisodeID != item.id,
+              engine.duration > 60,
+              engine.currentTime >= engine.duration - 25 else {
+            return nil
+        }
+        return state.nextEpisodeForCurrentPlayback()
+    }
+
+    private func upNextCard(episode: VODEpisode, remaining: TimeInterval) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("UP NEXT IN \(max(1, Int(remaining.rounded())))s")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    if let currentID = engine.currentItem?.id {
+                        state.dismissUpNext(forEpisodeID: currentID)
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+
+            Text("\(episode.codeLabel) · \(episode.title)")
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(.white)
+                .lineLimit(2)
+
+            HStack(spacing: 8) {
+                Button {
+                    state.playNextEpisode(episode)
+                } label: {
+                    Label("Play Next", systemImage: "play.fill")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+
+                Button("Cancel") {
+                    if let currentID = engine.currentItem?.id {
+                        state.dismissUpNext(forEpisodeID: currentID)
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .padding(14)
+        .frame(width: 270)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(.white.opacity(0.18), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.55), radius: 16, y: 8)
+    }
+}
+
+private struct PlaybackEndedOverlay: View {
+    @Environment(AppState.self) private var state
+    let item: PlayableItem
+    private var engine: PlayerEngine { state.playerEngine }
+
+    var body: some View {
+        if !isUpNextShowing {
+            VStack(spacing: 12) {
+                Button {
+                    engine.play()
+                } label: {
+                    Label("Replay", systemImage: "arrow.counterclockwise")
+                        .font(.system(size: 15, weight: .semibold))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 4)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+            }
+            .padding(22)
+            .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 16))
+            .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(.white.opacity(0.14)))
+        }
+    }
+
+    private var isUpNextShowing: Bool {
+        guard state.settings.autoPlayNextEpisode,
+              item.kind == .series,
+              state.dismissedUpNextEpisodeID != item.id,
+              engine.duration > 60,
+              engine.currentTime >= engine.duration - 25 else {
+            return false
+        }
+        return state.nextEpisodeForCurrentPlayback() != nil
     }
 }
 

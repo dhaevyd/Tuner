@@ -542,10 +542,16 @@ struct MovieDetailSheet: View {
         }
         .frame(width: 680, height: 420)
         .task {
+            let shouldProbeSize = state.shouldProbeExpectedSize(for: movie.accountID)
             async let detailsTask: VODMovieDetails? = try? state.fetchMovieDetails(for: movie)
-            async let sizeTask: Int64? = state.downloadManager.probeExpectedSize(for: movie.asPlayableItem())
+            let size: Int64?
+            if shouldProbeSize {
+                size = await state.downloadManager.probeExpectedSize(for: movie.asPlayableItem())
+            } else {
+                size = nil
+            }
             details = await detailsTask
-            expectedDownloadBytes = await sizeTask
+            expectedDownloadBytes = size
             isLoading = false
         }
     }

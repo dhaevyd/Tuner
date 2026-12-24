@@ -16,6 +16,7 @@ struct TunerApp: App {
                 }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
                     appState.playerEngine.flushProgress()
+                    appState.flushPendingSettingsSave()
                 }
         }
         .windowStyle(.titleBar)
@@ -40,6 +41,7 @@ struct TunerApp: App {
                     appState.togglePlayback()
                 }
                 .keyboardShortcut(.space, modifiers: [])
+                .disabled(appState.isSearchFocused)
 
                 Button("Stop Playback") {
                     appState.stopPlayback()
@@ -51,6 +53,7 @@ struct TunerApp: App {
                     appState.playerEngine.toggleMute()
                 }
                 .keyboardShortcut("m", modifiers: [])
+                .disabled(appState.isSearchFocused)
 
                 Divider()
 
@@ -58,21 +61,25 @@ struct TunerApp: App {
                     appState.stepLiveChannel(by: -1)
                 }
                 .keyboardShortcut(.upArrow, modifiers: [])
+                .disabled(appState.isSearchFocused)
 
                 Button("Next Channel") {
                     appState.stepLiveChannel(by: 1)
                 }
                 .keyboardShortcut(.downArrow, modifiers: [])
+                .disabled(appState.isSearchFocused)
 
                 Button("Skip Back 10s") {
                     appState.playerEngine.skip(by: -10)
                 }
                 .keyboardShortcut(.leftArrow, modifiers: [])
+                .disabled(appState.isSearchFocused)
 
                 Button("Skip Forward 10s") {
                     appState.playerEngine.skip(by: 10)
                 }
                 .keyboardShortcut(.rightArrow, modifiers: [])
+                .disabled(appState.isSearchFocused)
 
                 Divider()
 
@@ -85,6 +92,7 @@ struct TunerApp: App {
                     appState.togglePlayerFullscreen()
                 }
                 .keyboardShortcut("f", modifiers: [])
+                .disabled(appState.isSearchFocused)
 
                 Button("Cycle Aspect Ratio") {
                     appState.playerEngine.cycleAspectRatio()

@@ -252,6 +252,9 @@ struct AppSettings: Codable, Sendable, Equatable {
     var autoRefreshEPGHours: Int = 12
     var autoFallbackToExternalPlayer: Bool = false
     var showChannelNumbers: Bool = true
+    var volume: Float = 1.0
+    var isMuted: Bool = false
+    var aspectRatio: AspectRatioMode = .fit
 
     init() {}
 
@@ -267,6 +270,9 @@ struct AppSettings: Codable, Sendable, Equatable {
         autoRefreshEPGHours = (try? c.decode(Int.self, forKey: .autoRefreshEPGHours)) ?? 12
         autoFallbackToExternalPlayer = (try? c.decode(Bool.self, forKey: .autoFallbackToExternalPlayer)) ?? false
         showChannelNumbers = (try? c.decode(Bool.self, forKey: .showChannelNumbers)) ?? true
+        volume = min(1, max(0, (try? c.decode(Float.self, forKey: .volume)) ?? 1.0))
+        isMuted = (try? c.decode(Bool.self, forKey: .isMuted)) ?? false
+        aspectRatio = (try? c.decode(AspectRatioMode.self, forKey: .aspectRatio)) ?? .fit
     }
 }
 

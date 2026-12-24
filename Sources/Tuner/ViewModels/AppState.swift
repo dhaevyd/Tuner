@@ -94,6 +94,7 @@ final class AppState {
     var isNewPlaylistSheetPresented = false
     var pendingPlaylistItem: PlayableItem?
     var selectedPlaylistID: UUID?
+    /// True while any text view (search field, text field editor) is first responder.
     var isSearchFocused = false
     var bannerMessage: String?
     var errorMessage: String?
@@ -130,6 +131,10 @@ final class AppState {
     private var epgSyncTask: Task<Void, Never>?
     @ObservationIgnored private var isStartingPlayback = false
     @ObservationIgnored private var pendingRecordingAction: (() -> Void)?
+    @ObservationIgnored private var pendingChannelStepTask: Task<Void, Never>?
+    @ObservationIgnored private var settingsSaveTask: Task<Void, Never>?
+    @ObservationIgnored private var windowUpdateObserver: NSObjectProtocol?
+    @ObservationIgnored private var textEditingObservers: [NSObjectProtocol] = []
 
     init() {
         self.settings = store.loadSettings()
@@ -143,6 +148,12 @@ final class AppState {
         playerEngine.preferredBackend = settings.playbackBackend
         playerEngine.bufferProfile = settings.bufferProfile
         playerEngine.preferredLanguage = settings.preferredLanguage
+        playerEngine.volume = settings.volume
+        playerEngine.isMuted = settings.isMuted
+        playerEngine.aspectRatio = settings.aspectRatio
+        playerEngine.onPreferencesChanged = { [weak self] in
+            self?.handlePlayerPreferencesChanged()
+        }
         playerEngine.onProgressUpdate = { [weak self] item, position, duration in
             self?.recordProgress(for: item, position: position, duration: duration)
         }
@@ -199,9 +210,79 @@ final class AppState {
             self?.handleFullscreenWindowClosed()
         }
 
+        windowUpdateObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didUpdateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshTextInputFocus()
+            }
+        }
+        for name in [
+            NSControl.textDidBeginEditingNotification,
+            NSControl.textDidEndEditingNotification,
+            NSWindow.didBecomeKeyNotification
+        ] {
+            let observer = NotificationCenter.default.addObserver(
+                forName: name,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.refreshTextInputFocus()
+                }
+            }
+            textEditingObservers.append(observer)
+        }
+
         if let activeID = activeAccountID {
             loadCachedCatalog(for: activeID)
         }
+    }
+
+    deinit {
+        if let windowUpdateObserver {
+            NotificationCenter.default.removeObserver(windowUpdateObserver)
+        }
+        for observer in textEditingObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    private func refreshTextInputFocus() {
+        let focused = NSApp.keyWindow?.firstResponder is NSTextView
+        if isSearchFocused != focused {
+            isSearchFocused = focused
+        }
+    }
+
+    private func handlePlayerPreferencesChanged() {
+        if settings.volume != playerEngine.volume {
+            settings.volume = playerEngine.volume
+        }
+        if settings.isMuted != playerEngine.isMuted {
+            settings.isMuted = playerEngine.isMuted
+        }
+        if settings.aspectRatio != playerEngine.aspectRatio {
+            settings.aspectRatio = playerEngine.aspectRatio
+        }
+        scheduleSettingsSave()
+    }
+
+    private func scheduleSettingsSave() {
+        settingsSaveTask?.cancel()
+        settingsSaveTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.store.saveSettings(self.settings)
+        }
+    }
+
+    func flushPendingSettingsSave() {
+        settingsSaveTask?.cancel()
+        settingsSaveTask = nil
+        store.saveSettings(settings)
     }
 
     // MARK: - Computed Properties
@@ -828,8 +909,24 @@ final class AppState {
     // MARK: - Playback
 
     func playLiveChannel(_ channel: LiveChannel) {
+        pendingChannelStepTask?.cancel()
+        pendingChannelStepTask = nil
+        selectedLiveChannelID = channel.id
         let item = channel.asPlayableItem()
         startPlayback(item: item, resume: false)
+    }
+
+    /// Whether opening a movie detail sheet may probe the stream for its download size.
+    /// Many Xtream accounts allow a single connection; probing would knock out playback.
+    func shouldProbeExpectedSize(for accountID: UUID) -> Bool {
+        if let account = accounts.first(where: { $0.id == accountID }),
+           let info = account.accountInfo,
+           info.maxConnections <= 1,
+           playerEngine.currentItem != nil,
+           playerEngine.status.isActivePlayback {
+            return false
+        }
+        return true
     }
 
     func playCatchup(channel: LiveChannel, program: EPGProgram) {
@@ -1064,12 +1161,25 @@ final class AppState {
     func stepLiveChannel(by delta: Int) {
         let list = filteredLiveChannels
         guard !list.isEmpty else { return }
+        let nextChannel: LiveChannel
         if let currentID = selectedLiveChannelID ?? playerEngine.currentItem?.id,
            let idx = list.firstIndex(where: { $0.id == currentID }) {
             let nextIdx = (idx + delta + list.count) % list.count
-            playLiveChannel(list[nextIdx])
+            nextChannel = list[nextIdx]
         } else if let first = list.first {
-            playLiveChannel(first)
+            nextChannel = first
+        } else {
+            return
+        }
+        // Update the list highlight immediately; coalesce rapid Up/Down steps.
+        selectedLiveChannelID = nextChannel.id
+        pendingChannelStepTask?.cancel()
+        pendingChannelStepTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.pendingChannelStepTask = nil
+            guard let channel = self.liveChannels.first(where: { $0.id == nextChannel.id }) ?? self.selectedLiveChannel else { return }
+            self.playLiveChannel(channel)
         }
     }
 
@@ -1190,6 +1300,8 @@ final class AppState {
     }
 
     private func stopPlaybackImmediately() {
+        pendingChannelStepTask?.cancel()
+        pendingChannelStepTask = nil
         if fullscreenController.isVisible || playerPresentation == .fullscreen {
             fullscreenController.close()
         }
@@ -1391,6 +1503,8 @@ final class AppState {
         playerEngine.bufferProfile = settings.bufferProfile
         playerEngine.preferredLanguage = settings.preferredLanguage
         playerEngine.applyPreferredAudioTrackIfNeeded()
+        settingsSaveTask?.cancel()
+        settingsSaveTask = nil
         store.saveSettings(settings)
     }
 

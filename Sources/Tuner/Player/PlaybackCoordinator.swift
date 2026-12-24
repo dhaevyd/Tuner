@@ -21,7 +21,7 @@ extension PlaybackStatus {
         switch self {
         case .playing, .loading, .buffering:
             return true
-        case .idle, .paused, .failed:
+        case .idle, .paused, .ended, .failed:
             return false
         }
     }
