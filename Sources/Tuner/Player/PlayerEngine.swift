@@ -484,6 +484,10 @@ final class PlayerEngine {
         case .failed:
             reload()
             return
+        case .buffering where didPlayCurrentAttempt && !isWaitingForNetwork:
+            // A mid-stream rebuffer can still be paused by the user.
+            pause()
+            return
         case .idle, .loading, .buffering:
             return
         case .playing, .paused:
