@@ -3,17 +3,28 @@ import TunerCore
 
 struct MoviesView: View {
     @Environment(AppState.self) private var state
-    @State private var selectedMovie: VODMovie?
 
     private let columns = [
         GridItem(.adaptive(minimum: 150, maximum: 190), spacing: 18)
     ]
+    @State private var scrollID: String?
+
+    private var isShowingPlayer: Bool {
+        state.isShowingMoviePlayer && state.playerEngine.currentItem?.kind == .movie
+    }
+
+    private var gridFilterKey: String {
+        "\(state.selectedMovieCategoryID ?? "")|\(state.moviesFilterQuery)|\(state.moviesSortOrder.rawValue)"
+    }
 
     var body: some View {
-        @Bindable var bindable = state
+        ZStack {
+            gridContent
+                .opacity(isShowingPlayer ? 0 : 1)
+                .allowsHitTesting(!isShowingPlayer)
+                .accessibilityHidden(isShowingPlayer)
 
-        VStack(spacing: 0) {
-            if state.isShowingMoviePlayer && state.playerEngine.currentItem?.kind == .movie {
+            if isShowingPlayer {
                 HSplitView {
                     movieListPane
                         .frame(minWidth: 270, idealWidth: 320, maxWidth: 420)
@@ -21,93 +32,22 @@ struct MoviesView: View {
                     PlayerStageView(isCompact: false, surface: .inline)
                         .frame(minWidth: 520, maxWidth: .infinity, maxHeight: .infinity)
                 }
-            } else {
-                HStack {
-                    Text(headerTitle)
-                        .font(.title3.weight(.semibold))
-                    Text("\(state.filteredMovies.count)")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Picker("Sort", selection: $bindable.vodSortOrder) {
-                        ForEach(VODSortOrder.allCases) { order in
-                            Text(order.rawValue).tag(order)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(width: 210)
-                }
-                .padding(.horizontal, 20)
-                .padding(.vertical, 12)
-
-                Divider()
-
-                if state.filteredMovies.isEmpty {
-                    EmptyStateView(
-                        systemImage: "film",
-                        title: state.movies.isEmpty ? "No Movies Found" : "No Matching Movies",
-                        message: state.movies.isEmpty
-                            ? "Refresh your Xtream account to load VOD movies."
-                            : "Try a different search or category."
-                    )
-                } else {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 20) {
-                            if state.searchQuery.isEmpty && state.selectedMovieCategoryID == nil && !state.continueWatchingMovies.isEmpty {
-                                continueWatchingSection
-                            }
-
-                            LazyVGrid(columns: columns, spacing: 22) {
-                                ForEach(state.filteredMovies) { movie in
-                                    movieCard(movie)
-                                        .onTapGesture { selectedMovie = movie }
-                                        .contextMenu {
-                                            let entry = state.historyEntry(for: movie.id)
-                                            Button {
-                                                state.playItem(movie.asPlayableItem(), resume: true)
-                                            } label: {
-                                                Label(entry?.canResume == true ? "Resume Movie" : "Play Movie", systemImage: "play.fill")
-                                            }
-                                            if entry?.canResume == true {
-                                                Button {
-                                                    state.playItem(movie.asPlayableItem(), resume: false)
-                                                } label: {
-                                                    Label("Start Over", systemImage: "arrow.counterclockwise")
-                                                }
-                                            }
-                                            Button {
-                                                state.openInExternalPlayer(movie.asPlayableItem())
-                                            } label: {
-                                                Label("Open in External Player", systemImage: "arrow.up.right.square")
-                                            }
-                                            Divider()
-                                            Button {
-                                                state.toggleFavorite(movie.id)
-                                            } label: {
-                                                Label(
-                                                    state.isFavorite(movie.id) ? "Remove from Favorites" : "Add to Favorites",
-                                                    systemImage: state.isFavorite(movie.id) ? "star.slash" : "star"
-                                                )
-                                            }
-                                            PlaylistContextMenu(item: movie.asPlayableItem())
-                                        }
-                                }
-                            }
-                        }
-                        .padding(20)
-                    }
-                }
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onChange(of: gridFilterKey) { _, _ in
+            scrollID = nil
+            state.moviesScrollAnchorID = nil
+        }
         .overlay {
-            if let movie = selectedMovie {
+            if let movie = state.selectedMovie {
                 ZStack {
                     Color.black.opacity(0.58)
                         .ignoresSafeArea()
                         .contentShape(Rectangle())
-                        .onTapGesture { selectedMovie = nil }
+                        .onTapGesture { state.selectedMovie = nil }
 
-                    MovieDetailSheet(movie: movie, onDismiss: { selectedMovie = nil })
+                    MovieDetailSheet(movie: movie, onDismiss: { state.selectedMovie = nil })
                         .environment(state)
                         .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -118,60 +58,82 @@ struct MoviesView: View {
                         .shadow(color: .black.opacity(0.65), radius: 28, y: 12)
                 }
                 .transition(.opacity)
-                .onExitCommand { selectedMovie = nil }
+                .onExitCommand { state.selectedMovie = nil }
             }
         }
-        .animation(.easeInOut(duration: 0.16), value: selectedMovie?.id)
+        .animation(.easeInOut(duration: 0.16), value: state.selectedMovie?.id)
     }
 
-    private var continueWatchingSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Continue Watching")
-                .font(.headline)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 14) {
-                    ForEach(state.continueWatchingMovies.prefix(12), id: \.movie.id) { pair in
-                        VStack(alignment: .leading, spacing: 6) {
-                            ZStack(alignment: .bottomLeading) {
-                                CachedImageView(
-                                    url: pair.movie.posterURL,
-                                    fallbackText: pair.movie.name,
-                                    contentMode: .fill,
-                                    cornerRadius: 10
-                                )
-                                .frame(width: 210, height: 118)
-                                .clipped()
+    @ViewBuilder
+    private var gridContent: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(headerTitle)
+                    .font(.title3.weight(.semibold))
+                Text("\(state.filteredMovies.count)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Picker("Sort", selection: moviesSortBinding) {
+                    ForEach(VODSortOrder.allCases) { order in
+                        Text(order.rawValue).tag(order)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 210)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
 
-                                LinearGradient(
-                                    colors: [.clear, .black.opacity(0.85)],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                )
-                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            Divider()
 
-                                VStack(alignment: .leading, spacing: 4) {
-                                    HStack(spacing: 6) {
-                                        Image(systemName: "play.circle.fill")
-                                            .font(.title3)
-                                            .foregroundStyle(.white)
-                                        Text(pair.movie.name)
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(.white)
-                                            .lineLimit(1)
-                                    }
-                                    ProgressView(value: pair.entry.progress)
-                                        .tint(.accentColor)
+            if state.filteredMovies.isEmpty {
+                switch state.catalogSectionState(for: .movies) {
+                case .loading:
+                    CatalogSkeletonGrid(columns: columns)
+                case .failed(let message):
+                    EmptyStateView(
+                        systemImage: "exclamationmark.triangle",
+                        title: "Couldn't Load Movies",
+                        message: message,
+                        actionTitle: "Retry",
+                        action: { Task { await state.syncActiveAccount(includeEPG: false) } }
+                    )
+                case .ready, .empty:
+                    EmptyStateView(
+                        systemImage: "film",
+                        title: state.movies.isEmpty ? "No Movies Found" : "No Matching Movies",
+                        message: state.movies.isEmpty
+                            ? "Refresh your Xtream account to load VOD movies."
+                            : "Try a different search or category.",
+                        actionTitle: state.movies.isEmpty ? "Sync Now" : nil,
+                        action: state.movies.isEmpty ? { Task { await state.syncActiveAccount() } } : nil
+                    )
+                }
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 20) {
+                            MoviesContinueWatchingSection()
+
+                            LazyVGrid(columns: columns, spacing: 22) {
+                                ForEach(state.filteredMovies) { movie in
+                                    MovieCard(movie: movie)
+                                        .id(movie.id)
+                                        .onTapGesture { state.selectedMovie = movie }
                                 }
-                                .padding(10)
                             }
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .strokeBorder(.white.opacity(0.12), lineWidth: 1)
-                            )
+                            .scrollTargetLayout()
                         }
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            state.playItem(pair.movie.asPlayableItem(), resume: true)
+                        .padding(20)
+                    }
+                    .scrollPosition(id: $scrollID)
+                    .onAppear {
+                        restoreScrollPosition(proxy: proxy)
+                    }
+                    .onChange(of: scrollID) { _, newValue in
+                        if state.moviesScrollAnchorID != newValue {
+                            state.moviesScrollAnchorID = newValue
                         }
                     }
                 }
@@ -179,57 +141,27 @@ struct MoviesView: View {
         }
     }
 
-    private func movieCard(_ movie: VODMovie) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            ZStack(alignment: .topTrailing) {
-                CachedImageView(
-                    url: movie.posterURL,
-                    fallbackText: movie.name,
-                    contentMode: .fill,
-                    cornerRadius: 10
-                )
-                .aspectRatio(2 / 3, contentMode: .fit)
-
-                if let rating = movie.rating, rating > 0 {
-                    Text(String(format: "★ %.1f", rating))
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(.yellow)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
-                        .background(.black.opacity(0.75), in: Capsule())
-                        .padding(6)
-                }
-            }
-
-            if let entry = state.historyEntry(for: movie.id), entry.canResume {
-                ProgressView(value: entry.progress)
-                    .tint(.accentColor)
-            }
-
-            Text(movie.name)
-                .font(.callout.weight(.medium))
-                .lineLimit(2)
-
-            HStack(spacing: 6) {
-                if let year = movie.year {
-                    Text(year)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                Text(movie.containerExtension.uppercased())
-                    .font(.system(size: 9, weight: .bold, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 1)
-                    .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 3))
-            }
+    private func restoreScrollPosition(proxy: ScrollViewProxy) {
+        guard let target = scrollID ?? state.moviesScrollAnchorID else { return }
+        // Wait for the lazy grid to lay out before asking ScrollViewReader to jump.
+        DispatchQueue.main.async {
+            proxy.scrollTo(target, anchor: .top)
         }
-        .contentShape(Rectangle())
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+            proxy.scrollTo(target, anchor: .top)
+        }
+    }
+
+    private var moviesSortBinding: Binding<VODSortOrder> {
+        Binding(
+            get: { state.moviesSortOrder },
+            set: { state.moviesSortOrder = $0 }
+        )
     }
 
     private var headerTitle: String {
         if let catID = state.selectedMovieCategoryID,
-           let name = state.movieCategories.first(where: { $0.id == catID })?.name {
+           let name = state.movieCategoryName(for: catID) {
             return name
         }
         return "Movies"
@@ -262,38 +194,7 @@ struct MoviesView: View {
 
             List {
                 ForEach(state.filteredMovies) { movie in
-                    movieListRow(movie)
-                        .contentShape(Rectangle())
-                        .contextMenu {
-                            let entry = state.historyEntry(for: movie.id)
-                            Button {
-                                state.playItem(movie.asPlayableItem(), resume: true)
-                            } label: {
-                                Label(entry?.canResume == true ? "Resume Movie" : "Play Movie", systemImage: "play.fill")
-                            }
-                            if entry?.canResume == true {
-                                Button {
-                                    state.playItem(movie.asPlayableItem(), resume: false)
-                                } label: {
-                                    Label("Start Over", systemImage: "arrow.counterclockwise")
-                                }
-                            }
-                            Button {
-                                state.openInExternalPlayer(movie.asPlayableItem())
-                            } label: {
-                                Label("Open in External Player", systemImage: "arrow.up.right.square")
-                            }
-                            Divider()
-                            Button {
-                                state.toggleFavorite(movie.id)
-                            } label: {
-                                Label(
-                                    state.isFavorite(movie.id) ? "Remove from Favorites" : "Add to Favorites",
-                                    systemImage: state.isFavorite(movie.id) ? "star.slash" : "star"
-                                )
-                            }
-                            PlaylistContextMenu(item: movie.asPlayableItem())
-                        }
+                    MovieListRow(movie: movie)
                         .listRowInsets(EdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8))
                         .listRowBackground(
                             RoundedRectangle(cornerRadius: 8)
@@ -306,14 +207,186 @@ struct MoviesView: View {
         }
         .background(Color.black.opacity(0.18))
     }
+}
 
-    private func movieListRow(_ movie: VODMovie) -> some View {
-        let selected = state.playerEngine.currentItem?.id == movie.id
+private struct MoviesContinueWatchingSection: View {
+    @Environment(AppState.self) private var state
+
+    var body: some View {
+        let pairs = state.continueWatchingMovies
+        if state.moviesFilterQuery.isEmpty && state.selectedMovieCategoryID == nil && !pairs.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Continue Watching")
+                    .font(.headline)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 14) {
+                        ForEach(pairs.prefix(12), id: \.movie.id) { pair in
+                            MovieContinueWatchingCard(movie: pair.movie)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct MovieContinueWatchingCard: View {
+    @Environment(AppState.self) private var state
+    let movie: VODMovie
+
+    var body: some View {
         let entry = state.historyEntry(for: movie.id)
 
-        return HStack(spacing: 10) {
-            CachedImageView(url: movie.posterURL, fallbackText: movie.name, contentMode: .fill, cornerRadius: 5)
-                .frame(width: 32, height: 46)
+        VStack(alignment: .leading, spacing: 6) {
+            ZStack(alignment: .bottomLeading) {
+                CachedImageView(
+                    url: movie.posterURL,
+                    fallbackText: movie.name,
+                    contentMode: .fill,
+                    cornerRadius: 10,
+                    targetSize: CGSize(width: 210, height: 118)
+                )
+                .frame(width: 210, height: 118)
+                .clipped()
+
+                LinearGradient(
+                    colors: [.clear, .black.opacity(0.85)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "play.circle.fill")
+                            .font(.title3)
+                            .foregroundStyle(.white)
+                        Text(movie.name)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                    }
+                    ProgressView(value: entry?.progress ?? 0)
+                        .tint(.accentColor)
+                }
+                .padding(10)
+            }
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(.white.opacity(0.12), lineWidth: 1)
+            )
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            state.playItem(movie.asPlayableItem(), resume: true)
+        }
+    }
+}
+
+private struct MovieCard: View {
+    @Environment(AppState.self) private var state
+    let movie: VODMovie
+
+    var body: some View {
+        let entry = state.historyEntry(for: movie.id)
+        let isFavorite = state.isFavorite(movie.id)
+
+        VStack(alignment: .leading, spacing: 7) {
+            ZStack(alignment: .topTrailing) {
+                CachedImageView(
+                    url: movie.posterURL,
+                    fallbackText: movie.name,
+                    contentMode: .fill,
+                    cornerRadius: 10,
+                    targetSize: CGSize(width: 190, height: 285)
+                )
+                .aspectRatio(2 / 3, contentMode: .fit)
+
+                if let rating = movie.rating, rating > 0 {
+                    Text(String(format: "★ %.1f", rating))
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.yellow)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(.black.opacity(0.75), in: Capsule())
+                        .padding(6)
+                }
+            }
+
+            if let entry, entry.canResume {
+                ProgressView(value: entry.progress)
+                    .tint(.accentColor)
+            }
+
+            Text(movie.name)
+                .font(.callout.weight(.medium))
+                .lineLimit(2)
+
+            HStack(spacing: 6) {
+                if let year = movie.year {
+                    Text(year)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Text(movie.containerExtension.uppercased())
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 3))
+            }
+        }
+        .contentShape(Rectangle())
+        .contextMenu {
+            Button {
+                state.playItem(movie.asPlayableItem(), resume: true)
+            } label: {
+                Label(entry?.canResume == true ? "Resume Movie" : "Play Movie", systemImage: "play.fill")
+            }
+            if entry?.canResume == true {
+                Button {
+                    state.playItem(movie.asPlayableItem(), resume: false)
+                } label: {
+                    Label("Start Over", systemImage: "arrow.counterclockwise")
+                }
+            }
+            Button {
+                state.openInExternalPlayer(movie.asPlayableItem())
+            } label: {
+                Label("Open in External Player", systemImage: "arrow.up.right.square")
+            }
+            Divider()
+            Button {
+                state.toggleFavorite(movie.id)
+            } label: {
+                Label(
+                    isFavorite ? "Remove from Favorites" : "Add to Favorites",
+                    systemImage: isFavorite ? "star.slash" : "star"
+                )
+            }
+            PlaylistContextMenu(item: movie.asPlayableItem())
+        }
+    }
+}
+
+private struct MovieListRow: View {
+    @Environment(AppState.self) private var state
+    let movie: VODMovie
+
+    var body: some View {
+        let selected = state.playerEngine.currentItem?.id == movie.id
+        let entry = state.historyEntry(for: movie.id)
+        let isFavorite = state.isFavorite(movie.id)
+
+        HStack(spacing: 10) {
+            CachedImageView(
+                url: movie.posterURL,
+                fallbackText: movie.name,
+                contentMode: .fill,
+                cornerRadius: 5,
+                targetSize: CGSize(width: 32, height: 46)
+            )
+            .frame(width: 32, height: 46)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(movie.name)
@@ -347,9 +420,9 @@ struct MoviesView: View {
             Button {
                 state.toggleFavorite(movie.id)
             } label: {
-                Image(systemName: state.isFavorite(movie.id) ? "star.fill" : "star")
+                Image(systemName: isFavorite ? "star.fill" : "star")
                     .font(.system(size: 11))
-                    .foregroundStyle(state.isFavorite(movie.id) ? .yellow : .secondary.opacity(0.5))
+                    .foregroundStyle(isFavorite ? .yellow : .secondary.opacity(0.5))
             }
             .buttonStyle(.plain)
         }
@@ -357,6 +430,35 @@ struct MoviesView: View {
         .contentShape(Rectangle())
         .onTapGesture {
             state.playItem(movie.asPlayableItem(), resume: true)
+        }
+        .contextMenu {
+            Button {
+                state.playItem(movie.asPlayableItem(), resume: true)
+            } label: {
+                Label(entry?.canResume == true ? "Resume Movie" : "Play Movie", systemImage: "play.fill")
+            }
+            if entry?.canResume == true {
+                Button {
+                    state.playItem(movie.asPlayableItem(), resume: false)
+                } label: {
+                    Label("Start Over", systemImage: "arrow.counterclockwise")
+                }
+            }
+            Button {
+                state.openInExternalPlayer(movie.asPlayableItem())
+            } label: {
+                Label("Open in External Player", systemImage: "arrow.up.right.square")
+            }
+            Divider()
+            Button {
+                state.toggleFavorite(movie.id)
+            } label: {
+                Label(
+                    isFavorite ? "Remove from Favorites" : "Add to Favorites",
+                    systemImage: isFavorite ? "star.slash" : "star"
+                )
+            }
+            PlaylistContextMenu(item: movie.asPlayableItem())
         }
     }
 }
@@ -391,7 +493,8 @@ struct MovieDetailSheet: View {
                     url: details?.backdropURL ?? movie.posterURL,
                     fallbackText: movie.name,
                     contentMode: .fill,
-                    cornerRadius: 0
+                    cornerRadius: 0,
+                    targetSize: CGSize(width: 680, height: 170)
                 )
                 .frame(height: 170)
                 .clipped()
@@ -407,7 +510,8 @@ struct MovieDetailSheet: View {
                         url: movie.posterURL,
                         fallbackText: movie.name,
                         contentMode: .fill,
-                        cornerRadius: 10
+                        cornerRadius: 10,
+                        targetSize: CGSize(width: 96, height: 144)
                     )
                     .frame(width: 96, height: 144)
                     .shadow(color: .black.opacity(0.55), radius: 12, y: 6)
@@ -438,31 +542,52 @@ struct MovieDetailSheet: View {
             .frame(height: 170)
 
             VStack(alignment: .leading, spacing: 10) {
-                if let genre = details?.genre {
-                    Text(genre)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                }
-
                 if isLoading {
-                    ProgressView().controlSize(.small)
-                } else if let plot = details?.plot {
-                    Text(plot)
-                        .font(.callout)
-                        .foregroundStyle(.primary.opacity(0.9))
-                        .lineLimit(5)
-                }
+                    VStack(alignment: .leading, spacing: 10) {
+                        RedactedTextPlaceholder(
+                            text: "Action · Drama · Thriller",
+                            font: .caption.weight(.medium)
+                        )
+                        RedactedTextPlaceholder(
+                            text: "The plot and metadata for this movie load in the background. This placeholder spans several lines so the sheet keeps its layout steady while details arrive.",
+                            font: .callout,
+                            lineLimit: 5
+                        )
+                        RedactedTextPlaceholder(
+                            text: "Director: Loading director…",
+                            font: .caption
+                        )
+                        RedactedTextPlaceholder(
+                            text: "Cast: Loading cast members for this title…",
+                            font: .caption,
+                            lineLimit: 2
+                        )
+                    }
+                } else {
+                    if let genre = details?.genre {
+                        Text(genre)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
 
-                if let director = details?.director {
-                    Text("Director: \(director)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                if let cast = details?.cast {
-                    Text("Cast: \(cast)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
+                    if let plot = details?.plot {
+                        Text(plot)
+                            .font(.callout)
+                            .foregroundStyle(.primary.opacity(0.9))
+                            .lineLimit(5)
+                    }
+
+                    if let director = details?.director {
+                        Text("Director: \(director)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if let cast = details?.cast {
+                        Text("Cast: \(cast)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
                 }
 
                 Spacer(minLength: 8)
@@ -541,12 +666,26 @@ struct MovieDetailSheet: View {
             .padding(24)
         }
         .frame(width: 680, height: 420)
-        .task {
-            async let detailsTask: VODMovieDetails? = try? state.fetchMovieDetails(for: movie)
-            async let sizeTask: Int64? = state.downloadManager.probeExpectedSize(for: movie.asPlayableItem())
-            details = await detailsTask
-            expectedDownloadBytes = await sizeTask
+        .task(id: movie.id) {
+            isLoading = true
+            details = nil
+            expectedDownloadBytes = nil
+            let shouldProbeSize = state.shouldProbeExpectedSize(for: movie.accountID)
+            let probeTask: Task<Int64?, Never>? = shouldProbeSize
+                ? Task { await state.downloadManager.probeExpectedSize(for: movie.asPlayableItem()) }
+                : nil
+            let loaded = try? await state.fetchMovieDetails(for: movie)
+            guard !Task.isCancelled else {
+                probeTask?.cancel()
+                return
+            }
+            details = loaded
             isLoading = false
+            if let probeTask {
+                let size = await probeTask.value
+                guard !Task.isCancelled else { return }
+                expectedDownloadBytes = size
+            }
         }
     }
 

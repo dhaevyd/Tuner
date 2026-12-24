@@ -40,10 +40,39 @@ struct RecordingEntry: Identifiable, Codable, Sendable, Equatable {
     let createdAt: Date
     let durationSeconds: TimeInterval
     let fileSizeBytes: Int64
+    var exportedMP4Path: String? = nil
+    var exportedMP4CreatedAt: Date? = nil
+    var exportedMP4Note: String? = nil
+    var exportedMP4FileSizeBytes: Int64? = nil
 
     var localFileURL: URL? {
         let url = URL(fileURLWithPath: localFilePath)
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    /// Existing metadata always decodes; a missing MP4 on disk is treated as not exported.
+    var exportedMP4URL: URL? {
+        guard let exportedMP4Path else { return nil }
+        let url = URL(fileURLWithPath: exportedMP4Path)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    /// Size of the currently available file: original TS, else MP4 (live or recorded), else last TS size.
+    var displayedFileSizeBytes: Int64 {
+        if let url = localFileURL,
+           let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+           let size = (attrs[.size] as? NSNumber)?.int64Value {
+            return size
+        }
+        if let url = exportedMP4URL,
+           let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+           let size = (attrs[.size] as? NSNumber)?.int64Value {
+            return size
+        }
+        if exportedMP4URL != nil, let stored = exportedMP4FileSizeBytes {
+            return stored
+        }
+        return fileSizeBytes
     }
 }
 
@@ -94,6 +123,9 @@ final class DownloadManager: NSObject {
     @ObservationIgnored private var activeTasks: [String: URLSessionDownloadTask] = [:]
     @ObservationIgnored private var taskIDToEntryID: [Int: String] = [:]
     @ObservationIgnored private var expectedSizeCache: [URL: Int64] = [:]
+    @ObservationIgnored private var activeProbeSessions: [ObjectIdentifier: URLSession] = [:]
+    /// Set by AppState; returns false while a single-connection account is playing/pending.
+    @ObservationIgnored var isStreamProbeAllowed: ((UUID) -> Bool)?
     @ObservationIgnored private let encoder: JSONEncoder = {
         let enc = JSONEncoder()
         enc.dateEncodingStrategy = .iso8601
@@ -143,17 +175,35 @@ final class DownloadManager: NSObject {
         return entry.localFileURL
     }
 
+    func cancelActiveProbes() {
+        let sessions = activeProbeSessions.values
+        activeProbeSessions.removeAll()
+        for session in sessions {
+            session.invalidateAndCancel()
+        }
+    }
+
+    private func probeAllowed(accountID: UUID) -> Bool {
+        isStreamProbeAllowed?(accountID) ?? true
+    }
+
     /// Probes expected download size in bytes using HTTP HEAD (with Range fallback).
     func probeExpectedSize(for item: PlayableItem) async -> Int64? {
         let url = item.streamURL
         if let cached = expectedSizeCache[url] {
             return cached
         }
+        guard probeAllowed(accountID: item.accountID) else { return nil }
 
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 8
         let probeSession = URLSession(configuration: config)
-        defer { probeSession.invalidateAndCancel() }
+        let key = ObjectIdentifier(probeSession)
+        activeProbeSessions[key] = probeSession
+        defer {
+            activeProbeSessions.removeValue(forKey: key)
+            probeSession.invalidateAndCancel()
+        }
 
         // 1. Try HEAD first
         var headReq = URLRequest(url: url)
@@ -165,10 +215,12 @@ final class DownloadManager: NSObject {
            let http = resp as? HTTPURLResponse,
            (200...299).contains(http.statusCode),
            http.expectedContentLength > 0 {
+            guard probeAllowed(accountID: item.accountID) else { return nil }
             expectedSizeCache[url] = http.expectedContentLength
             return http.expectedContentLength
         }
 
+        guard probeAllowed(accountID: item.accountID) else { return nil }
         // 2. Fallback: 1-byte Range GET to read Content-Range: bytes 0-0/<total>
         var rangeReq = URLRequest(url: url)
         rangeReq.httpMethod = "GET"
@@ -178,6 +230,7 @@ final class DownloadManager: NSObject {
         }
         if let (_, resp) = try? await probeSession.data(for: rangeReq),
            let http = resp as? HTTPURLResponse {
+            guard probeAllowed(accountID: item.accountID) else { return nil }
             if let contentRange = http.value(forHTTPHeaderField: "Content-Range"),
                let totalStr = contentRange.split(separator: "/").last,
                let total = Int64(totalStr), total > 0 {
@@ -247,7 +300,8 @@ final class DownloadManager: NSObject {
         saveDownloads()
     }
 
-    func registerRecording(fileURL: URL, title: String, channelName: String, durationSeconds: TimeInterval) {
+    @discardableResult
+    func registerRecording(fileURL: URL, title: String, channelName: String, durationSeconds: TimeInterval) -> RecordingEntry {
         let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path)
         let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
         let entry = RecordingEntry(
@@ -260,10 +314,119 @@ final class DownloadManager: NSObject {
         )
         recordings.insert(entry, at: 0)
         saveRecordings()
+        return entry
+    }
+
+    func recording(withID id: UUID) -> RecordingEntry? {
+        recordings.first(where: { $0.id == id })
+    }
+
+    func markRecordingExported(id: UUID, mp4URL: URL, note: String?) {
+        guard let idx = recordings.firstIndex(where: { $0.id == id }) else { return }
+        recordings[idx].exportedMP4Path = mp4URL.path
+        recordings[idx].exportedMP4CreatedAt = Date()
+        recordings[idx].exportedMP4Note = note
+        let attrs = try? FileManager.default.attributesOfItem(atPath: mp4URL.path)
+        recordings[idx].exportedMP4FileSizeBytes = (attrs?[.size] as? NSNumber)?.int64Value
+        saveRecordings()
+    }
+
+    /// Deletes the original `.ts` only when the validated MP4 has every required track and exists.
+    func deleteRecordingSourceFile(
+        id: UUID,
+        exportHasVideo: Bool,
+        exportHasAudio: Bool,
+        sourceHadVideoTracks: Bool
+    ) {
+        guard let idx = recordings.firstIndex(where: { $0.id == id }) else { return }
+        guard exportHasVideo || exportHasAudio else { return }
+        guard !sourceHadVideoTracks || exportHasVideo else { return }
+        let path = recordings[idx].localFilePath
+        let mp4Path = recordings[idx].exportedMP4Path
+        guard let mp4Path, mp4Path != path, recordings[idx].exportedMP4URL != nil else { return }
+        try? FileManager.default.removeItem(atPath: path)
+    }
+
+    func suggestedMP4URL(for recording: RecordingEntry) -> URL {
+        let sourceURL = URL(fileURLWithPath: recording.localFilePath)
+        let directory = sourceURL.deletingLastPathComponent()
+        let baseName = Self.mp4BaseName(
+            channelName: recording.channelName,
+            title: recording.title,
+            createdAt: recording.createdAt
+        )
+        var candidate = directory.appendingPathComponent("\(baseName).mp4")
+        var suffix = 2
+        while FileManager.default.fileExists(atPath: candidate.path) {
+            candidate = directory.appendingPathComponent("\(baseName) (\(suffix)).mp4")
+            suffix += 1
+        }
+        return candidate
+    }
+
+    static func mp4BaseName(channelName: String, title: String, createdAt: Date) -> String {
+        let channel = channelName.trimmingCharacters(in: .whitespacesAndNewlines)
+        var titlePart = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !channel.isEmpty {
+            let boundaryCharacters: Set<Character> = [" ", "-", ":", "·", "–", "—", "|", "/", ","]
+            for separator in ["\(channel) · ", "\(channel) - ", "\(channel): ", channel] {
+                guard titlePart.hasPrefix(separator) else { continue }
+                let remainder = titlePart.dropFirst(separator.count)
+                if separator == channel, let first = remainder.first, !boundaryCharacters.contains(first) {
+                    continue
+                }
+                titlePart = String(remainder).trimmingCharacters(in: .whitespacesAndNewlines)
+                break
+            }
+        }
+        let dateFormatter = DateFormatter()
+        dateFormatter.locale = Locale(identifier: "en_US_POSIX")
+        dateFormatter.dateFormat = "yyyy-MM-dd HH.mm.ss"
+        let datePart = dateFormatter.string(from: createdAt)
+
+        let raw: String
+        if channel.isEmpty {
+            raw = titlePart.isEmpty ? "Recording - \(datePart)" : titlePart
+        } else if titlePart.isEmpty {
+            raw = "\(channel) - \(datePart)"
+        } else {
+            raw = "\(channel) - \(titlePart)"
+        }
+        return sanitizeFileName(raw)
+    }
+
+    private static func sanitizeFileName(_ raw: String) -> String {
+        let forbidden = CharacterSet(charactersIn: "/:\\?*\"<>|")
+            .union(.newlines)
+            .union(.controlCharacters)
+        let scalars = raw.unicodeScalars.map { scalar -> Character in
+            forbidden.contains(scalar) ? "-" : Character(String(scalar))
+        }
+        var result = String(scalars)
+            .replacingOccurrences(of: "  ", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        while result.hasPrefix(".") {
+            result.removeFirst()
+        }
+        if result.utf8.count > 200 {
+            var truncated = ""
+            var byteCount = 0
+            for character in result {
+                let characterBytes = String(character).utf8.count
+                if byteCount + characterBytes > 200 { break }
+                truncated.append(character)
+                byteCount += characterBytes
+            }
+            result = truncated.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return result.isEmpty ? "Recording" : result
     }
 
     func deleteRecording(id: UUID) {
         if let rec = recordings.first(where: { $0.id == id }) {
+            if let mp4Path = rec.exportedMP4Path, mp4Path != rec.localFilePath {
+                try? FileManager.default.removeItem(atPath: mp4Path)
+            }
             try? FileManager.default.removeItem(atPath: rec.localFilePath)
         }
         recordings.removeAll { $0.id == id }

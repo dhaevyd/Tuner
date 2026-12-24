@@ -27,9 +27,9 @@ else
 fi
 
 cd "$SCRIPT_DIR"
-swift build -c "$CONFIGURATION" "${ARCH_ARGS[@]}"
+swift build -c "$CONFIGURATION" ${ARCH_ARGS[@]+"${ARCH_ARGS[@]}"}
 
-BIN_DIR="$(swift build -c "$CONFIGURATION" "${ARCH_ARGS[@]}" --show-bin-path)"
+BIN_DIR="$(swift build -c "$CONFIGURATION" ${ARCH_ARGS[@]+"${ARCH_ARGS[@]}"} --show-bin-path)"
 BIN_PATH="$BIN_DIR/$APP_NAME"
 
 if [[ ! -f "$BIN_PATH" ]]; then

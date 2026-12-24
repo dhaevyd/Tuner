@@ -5,11 +5,12 @@ struct LiveTVView: View {
     @Environment(AppState.self) private var state
     @State private var activeSchedule: [EPGProgram] = []
     @State private var isLoadingSchedule = false
-    @State private var showFavoritesOnly = false
 
-    private var displayedChannels: [LiveChannel] {
-        let base = state.filteredLiveChannels
-        return showFavoritesOnly ? base.filter { state.isFavorite($0.id) } : base
+    private var favoritesOnlyBinding: Binding<Bool> {
+        Binding(
+            get: { state.showFavoritesOnly },
+            set: { state.showFavoritesOnly = $0 }
+        )
     }
 
     var body: some View {
@@ -23,20 +24,22 @@ struct LiveTVView: View {
     }
 
     private var channelListPane: some View {
-        VStack(spacing: 0) {
+        let channels = state.displayedLiveChannels
+
+        return VStack(spacing: 0) {
             HStack {
                 Text(headerTitle)
                     .font(.headline)
                     .lineLimit(1)
                 Spacer()
-                Toggle(isOn: $showFavoritesOnly) {
-                    Image(systemName: showFavoritesOnly ? "star.fill" : "star")
-                        .foregroundStyle(showFavoritesOnly ? .yellow : .secondary)
+                Toggle(isOn: favoritesOnlyBinding) {
+                    Image(systemName: state.showFavoritesOnly ? "star.fill" : "star")
+                        .foregroundStyle(state.showFavoritesOnly ? .yellow : .secondary)
                 }
                 .toggleStyle(.button)
                 .buttonStyle(.borderless)
                 .help("Favorites only")
-                Text("\(displayedChannels.count)")
+                Text("\(channels.count)")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
@@ -45,128 +48,66 @@ struct LiveTVView: View {
 
             Divider()
 
-            if displayedChannels.isEmpty {
-                EmptyStateView(
-                    systemImage: "tv.slash",
-                    title: state.liveChannels.isEmpty ? "No Channels Loaded" : "No Matching Channels",
-                    message: state.liveChannels.isEmpty
-                        ? "Refresh your Xtream Codes account to fetch live channels."
-                        : "Try clearing your search or category filter.",
-                    actionTitle: state.liveChannels.isEmpty ? "Sync Now" : nil,
-                    action: state.liveChannels.isEmpty ? { Task { await state.syncActiveAccount() } } : nil
-                )
+            if channels.isEmpty {
+                switch state.catalogSectionState(for: .channels) {
+                case .loading:
+                    CatalogLoadingView(
+                        status: state.syncStatusText,
+                        stages: state.syncStageStates
+                    )
+                case .failed(let message):
+                    EmptyStateView(
+                        systemImage: "exclamationmark.triangle",
+                        title: "Couldn't Load Channels",
+                        message: message,
+                        actionTitle: "Retry",
+                        action: { Task { await state.syncActiveAccount(includeEPG: false) } }
+                    )
+                case .ready, .empty:
+                    EmptyStateView(
+                        systemImage: "tv.slash",
+                        title: state.liveChannels.isEmpty ? "No Channels Loaded" : "No Matching Channels",
+                        message: state.liveChannels.isEmpty
+                            ? "Refresh your Xtream Codes account to fetch live channels."
+                            : "Try clearing your search or category filter.",
+                        actionTitle: state.liveChannels.isEmpty ? "Sync Now" : nil,
+                        action: state.liveChannels.isEmpty ? { Task { await state.syncActiveAccount() } } : nil
+                    )
+                }
             } else {
-                List {
-                    ForEach(displayedChannels) { channel in
-                        channelRow(channel)
-                            .contentShape(Rectangle())
-                            .contextMenu {
-                                channelContextMenu(channel)
-                            }
-                            .listRowInsets(EdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8))
-                            .listRowBackground(
-                                RoundedRectangle(cornerRadius: 8)
-                                    .fill(isSelected(channel) ? Color.accentColor.opacity(0.22) : Color.clear)
-                                    .padding(.horizontal, 4)
-                            )
+                ScrollViewReader { proxy in
+                    List {
+                        ForEach(channels) { channel in
+                            LiveChannelRow(channel: channel)
+                                .id(channel.id)
+                                .listRowInsets(EdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8))
+                                .listRowBackground(
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .fill(isSelected(channel) ? Color.accentColor.opacity(0.22) : Color.clear)
+                                        .padding(.horizontal, 4)
+                                )
+                        }
+                    }
+                    .listStyle(.plain)
+                    .onAppear {
+                        scrollToSelectedChannel(proxy: proxy)
+                    }
+                    .onChange(of: state.selectedLiveChannelID) { _, _ in
+                        scrollToSelectedChannel(proxy: proxy)
                     }
                 }
-                .listStyle(.plain)
             }
         }
         .background(Color.black.opacity(0.18))
     }
 
-    private func channelRow(_ channel: LiveChannel) -> some View {
-        let nowNext = state.nowNext(for: channel)
-        let selected = isSelected(channel)
-
-        return HStack(spacing: 10) {
-            if state.settings.showChannelNumbers, let num = channel.channelNumber {
-                Text("\(num)")
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.tertiary)
-                    .frame(width: 28, alignment: .trailing)
+    private func scrollToSelectedChannel(proxy: ScrollViewProxy) {
+        guard let id = state.selectedLiveChannelID ?? state.playerEngine.currentItem?.liveChannel?.id else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                proxy.scrollTo(id, anchor: .center)
             }
-
-            CachedImageView(url: channel.logoURL, fallbackText: channel.initials, cornerRadius: 6)
-                .frame(width: 38, height: 38)
-
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 5) {
-                    Text(channel.name)
-                        .font(.system(size: 13, weight: selected ? .semibold : .medium))
-                        .lineLimit(1)
-                    if channel.hasArchive {
-                        Image(systemName: "clock.arrow.circlepath")
-                            .font(.system(size: 9))
-                            .foregroundStyle(.indigo)
-                            .help("Catch-up archive (\(channel.archiveDays)d)")
-                    }
-                }
-
-                if let now = nowNext.now {
-                    Text(now.title)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            Capsule().fill(Color.white.opacity(0.12))
-                            Capsule()
-                                .fill(Color.accentColor)
-                                .frame(width: geo.size.width * now.progress())
-                        }
-                    }
-                    .frame(height: 2.5)
-                } else {
-                    Text(channel.categoryName)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                }
-            }
-
-            Spacer(minLength: 4)
-
-            Button {
-                state.toggleFavorite(channel.id)
-            } label: {
-                Image(systemName: state.isFavorite(channel.id) ? "star.fill" : "star")
-                    .font(.system(size: 11))
-                    .foregroundStyle(state.isFavorite(channel.id) ? .yellow : .secondary.opacity(0.5))
-            }
-            .buttonStyle(.plain)
         }
-        .padding(.vertical, 3)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            state.playLiveChannel(channel)
-        }
-    }
-
-    @ViewBuilder
-    private func channelContextMenu(_ channel: LiveChannel) -> some View {
-        Button {
-            state.playLiveChannel(channel)
-        } label: {
-            Label("Play", systemImage: "play.fill")
-        }
-        Button {
-            state.openInExternalPlayer(channel.asPlayableItem())
-        } label: {
-            Label("Open in External Player", systemImage: "arrow.up.right.square")
-        }
-        Divider()
-        Button {
-            state.toggleFavorite(channel.id)
-        } label: {
-            Label(
-                state.isFavorite(channel.id) ? "Remove from Favorites" : "Add to Favorites",
-                systemImage: state.isFavorite(channel.id) ? "star.slash" : "star"
-            )
-        }
-        PlaylistContextMenu(item: channel.asPlayableItem())
     }
 
     private var playerAndSchedulePane: some View {
@@ -191,8 +132,13 @@ struct LiveTVView: View {
     private func scheduleDrawer(for channel: LiveChannel) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                CachedImageView(url: channel.logoURL, fallbackText: channel.initials, cornerRadius: 6)
-                    .frame(width: 28, height: 28)
+                CachedImageView(
+                    url: channel.logoURL,
+                    fallbackText: channel.initials,
+                    cornerRadius: 6,
+                    targetSize: CGSize(width: 28, height: 28)
+                )
+                .frame(width: 28, height: 28)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(channel.name)
                         .font(.subheadline.weight(.semibold))
@@ -301,7 +247,7 @@ struct LiveTVView: View {
 
     private var headerTitle: String {
         if let catID = state.selectedLiveCategoryID,
-           let name = state.liveCategories.first(where: { $0.id == catID })?.name {
+           let name = state.liveCategoryName(for: catID) {
             return name
         }
         return "All Channels"
@@ -315,5 +261,106 @@ struct LiveTVView: View {
         let fmt = DateFormatter()
         fmt.timeStyle = .short
         return "\(fmt.string(from: program.start))–\(fmt.string(from: program.end))"
+    }
+}
+
+private struct LiveChannelRow: View {
+    @Environment(AppState.self) private var state
+    let channel: LiveChannel
+
+    var body: some View {
+        let nowNext = state.nowNext(for: channel)
+        let selected = state.selectedLiveChannelID == channel.id || state.playerEngine.currentItem?.id == channel.id
+        let isFavorite = state.isFavorite(channel.id)
+
+        HStack(spacing: 10) {
+            if state.settings.showChannelNumbers, let num = channel.channelNumber {
+                Text("\(num)")
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+                    .frame(width: 28, alignment: .trailing)
+            }
+
+            CachedImageView(
+                url: channel.logoURL,
+                fallbackText: channel.initials,
+                cornerRadius: 6,
+                targetSize: CGSize(width: 38, height: 38)
+            )
+            .frame(width: 38, height: 38)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Text(channel.name)
+                        .font(.system(size: 13, weight: selected ? .semibold : .medium))
+                        .lineLimit(1)
+                    if channel.hasArchive {
+                        Image(systemName: "clock.arrow.circlepath")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.indigo)
+                            .help("Catch-up archive (\(channel.archiveDays)d)")
+                    }
+                }
+
+                if let now = nowNext.now {
+                    Text(now.title)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Color.white.opacity(0.12))
+                            Capsule()
+                                .fill(Color.accentColor)
+                                .frame(width: geo.size.width * now.progress())
+                        }
+                    }
+                    .frame(height: 2.5)
+                } else {
+                    Text(channel.categoryName)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                state.toggleFavorite(channel.id)
+            } label: {
+                Image(systemName: isFavorite ? "star.fill" : "star")
+                    .font(.system(size: 11))
+                    .foregroundStyle(isFavorite ? .yellow : .secondary.opacity(0.5))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.vertical, 3)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            state.playLiveChannel(channel)
+        }
+        .contextMenu {
+            Button {
+                state.playLiveChannel(channel)
+            } label: {
+                Label("Play", systemImage: "play.fill")
+            }
+            Button {
+                state.openInExternalPlayer(channel.asPlayableItem())
+            } label: {
+                Label("Open in External Player", systemImage: "arrow.up.right.square")
+            }
+            Divider()
+            Button {
+                state.toggleFavorite(channel.id)
+            } label: {
+                Label(
+                    isFavorite ? "Remove from Favorites" : "Add to Favorites",
+                    systemImage: isFavorite ? "star.slash" : "star"
+                )
+            }
+            PlaylistContextMenu(item: channel.asPlayableItem())
+        }
     }
 }

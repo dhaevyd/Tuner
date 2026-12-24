@@ -15,27 +15,12 @@ struct MainView: View {
                     SidebarView()
                         .navigationSplitViewColumnWidth(min: 210, ideal: 240, max: 300)
                 } detail: {
-                    ZStack(alignment: .bottomTrailing) {
-                        detailContent
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .background(Color(nsColor: NSColor(calibratedRed: 0.06, green: 0.065, blue: 0.08, alpha: 1)))
-
-                        if state.shouldShowDockedPlayer {
-                            PlayerStageView(isCompact: true, surface: .docked)
-                                .frame(width: 340, height: 191)
-                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .strokeBorder(.white.opacity(0.18), lineWidth: 1)
-                                )
-                                .shadow(color: .black.opacity(0.6), radius: 18, y: 8)
-                                .padding(18)
-                                .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .bottomTrailing)))
-                        }
-                    }
+                    detailContent
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color(nsColor: NSColor(calibratedRed: 0.06, green: 0.065, blue: 0.08, alpha: 1)))
                 }
                 .searchable(
-                    text: $bindable.searchQuery,
+                    text: searchBinding,
                     placement: .toolbar,
                     prompt: searchPrompt
                 )
@@ -113,12 +98,24 @@ struct MainView: View {
             NewPlaylistSheet(initialItem: state.pendingPlaylistItem)
                 .environment(state)
         }
+        .alert("Stop Recording?", isPresented: $bindable.isRecordingStopConfirmationPresented) {
+            Button("Stop Recording and Continue", role: .destructive) {
+                state.confirmRecordingStopAndContinue()
+            }
+            Button("Cancel", role: .cancel) {
+                state.cancelRecordingStopConfirmation()
+            }
+        } message: {
+            Text("A live recording is in progress. Continuing will end the recording and save what has been recorded so far.")
+        }
+        .background(WindowAccessor { window in
+            state.registerMainWindow(window)
+        })
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.willExitFullScreenNotification)) { _ in
             state.handleWindowWillExitFullScreen()
         }
         .animation(.easeInOut(duration: 0.2), value: state.errorMessage)
         .animation(.easeInOut(duration: 0.2), value: state.bannerMessage)
-        .animation(.easeInOut(duration: 0.2), value: state.shouldShowDockedPlayer)
     }
 
     @ViewBuilder
@@ -147,12 +144,13 @@ struct MainView: View {
                 SettingsView()
             }
         }
-        .overlay {
-            if state.isSyncing && state.liveChannels.isEmpty && state.movies.isEmpty && state.series.isEmpty {
-                CatalogLoadingView(status: state.syncStatusText)
-                    .transition(.opacity)
-            }
-        }
+    }
+
+    private var searchBinding: Binding<String> {
+        Binding(
+            get: { state.searchText(for: state.selectedSection) },
+            set: { state.setSearchText($0, for: state.selectedSection) }
+        )
     }
 
     private var searchPrompt: String {
@@ -219,5 +217,39 @@ struct MainView: View {
         Label(label, systemImage: icon)
             .font(.caption)
             .foregroundStyle(.secondary)
+    }
+}
+
+/// Captures the main app window from the main WindowGroup content so playback parking and
+/// "bring main window forward" never guess from NSApp.windows.
+private struct WindowAccessor: NSViewRepresentable {
+    let onWindowChange: (NSWindow?) -> Void
+
+    func makeNSView(context: Context) -> WindowProbeView {
+        let view = WindowProbeView()
+        view.onWindowChange = onWindowChange
+        return view
+    }
+
+    func updateNSView(_ nsView: WindowProbeView, context: Context) {
+        nsView.onWindowChange = onWindowChange
+        nsView.notifyIfNeeded()
+    }
+}
+
+private final class WindowProbeView: NSView {
+    var onWindowChange: ((NSWindow?) -> Void)?
+    private weak var lastWindow: NSWindow?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        notifyIfNeeded()
+    }
+
+    func notifyIfNeeded() {
+        if lastWindow !== window {
+            lastWindow = window
+            onWindowChange?(window)
+        }
     }
 }

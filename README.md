@@ -42,16 +42,34 @@ open Package.swift
 
 ## Keyboard Shortcuts
 
+Shortcuts are handled by a single local key monitor and work in the main window, the mini-player and fullscreen. They are ignored when nothing is loaded, in any other window (Settings, Keyboard Shortcuts), while typing in a text field, while a list/sidebar or control has focus, or when a sheet, alert, popover, menu or detail overlay is open. Tab, Return/Enter and ⌘/⌃/⌥ combinations are never handled. The full, generated list is also available from **Help → Keyboard Shortcuts** and **Settings → Keyboard Shortcuts**.
+
 | Action | Shortcut |
 |---|---|
-| Play / Pause | `Space` |
+| Play / Pause (Retry if failed, Replay if ended) | `Space` / `K` |
+| Stop Playback | `⌘.` |
+| Floating Mini-Player | `P` / `⌘P` |
+| Video Fullscreen | `F` |
+| Exit Fullscreen | `Esc` |
+| Stream Info | `I` |
+| Seek −10s / +10s (movies & episodes) | `←` / `→` |
+| Seek −60s / +60s (movies & episodes) | `⇧←` / `⇧→` |
+| Seek −30s / +30s (movies & episodes) | `J` / `L` |
+| Jump to 0%–90% (movies & episodes) | `0`–`9` |
+| Jump to Start | `Home` |
+| Playback Speed Up / Down (VOD) | `]` / `[`, `>` / `<`, `.` / `,` |
+| Reset Playback Speed (1×) | `\` |
+| Volume +5% / −5% | `=` / `+` / `−`, `⇧↑` / `⇧↓` |
+| Volume +5% / −5% (movies & episodes) | `↑` / `↓` |
 | Mute / Unmute | `M` |
-| Fullscreen | `F` |
-| Previous / Next Channel | `↑` / `↓` |
-| Seek ±10s (VOD) | `←` / `→` |
-| Floating Mini-Player | `⌘P` |
+| Cycle Subtitles (including Off) | `C` |
+| Cycle Audio Tracks | `A` |
+| Cycle Aspect Ratio | `Z` / `⇧⌘A` |
+| Previous / Next Channel (Live) | `↑` / `↓`, `N` / `⇧N` |
+| Previous Live Channel | `Delete` |
+| Start / Stop Recording (Live, VLCKit) | `R` |
+| Next / Previous Episode | `N` / `⇧N` |
 | Refresh Active Account | `⌘R` |
 | Add Xtream Account | `⌘N` |
-| Cycle Aspect Ratio | `⇧⌘A` |
 | Open in External Player | `⇧⌘O` |
-| Switch Section | `⌘1` – `⌘6` |
+| Switch Section | `⌘1` – `⌘7` |

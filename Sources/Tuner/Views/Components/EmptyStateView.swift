@@ -1,4 +1,5 @@
 import SwiftUI
+import TunerCore
 
 struct EmptyStateView: View {
     let systemImage: String
@@ -32,20 +33,10 @@ struct EmptyStateView: View {
 
 struct CatalogLoadingView: View {
     let status: String
-    @State private var pulse = false
+    var stages: [CatalogStage: CatalogStageState] = [:]
 
     var body: some View {
         VStack(spacing: 18) {
-            ZStack {
-                Circle()
-                    .fill(Color.accentColor.opacity(0.12))
-                    .frame(width: 76, height: 76)
-                    .scaleEffect(pulse ? 1.08 : 0.9)
-                ProgressView()
-                    .controlSize(.large)
-                    .tint(.accentColor)
-            }
-
             VStack(spacing: 6) {
                 Text("Getting Tuner ready")
                     .font(.title3.weight(.semibold))
@@ -56,26 +47,165 @@ struct CatalogLoadingView: View {
                     .lineLimit(2)
             }
 
-            HStack(spacing: 8) {
-                ForEach(0..<5, id: \.self) { index in
-                    RoundedRectangle(cornerRadius: 3)
-                        .fill(Color.accentColor.opacity(pulse ? (index.isMultiple(of: 2) ? 0.75 : 0.28) : 0.28))
-                        .frame(width: 28, height: 5)
+            VStack(spacing: 9) {
+                ForEach(CatalogStage.allCases) { stage in
+                    CatalogStageStatusRow(
+                        stage: stage,
+                        state: stages[stage] ?? .pending
+                    )
+                }
+            }
+            .padding(.horizontal, 4)
+
+            IndeterminateActivityBar()
+        }
+        .padding(26)
+        .frame(maxWidth: 360)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(.white.opacity(0.12))
+        )
+        .shadow(color: .black.opacity(0.25), radius: 24, y: 10)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(20)
+    }
+}
+
+private struct CatalogStageStatusRow: View {
+    let stage: CatalogStage
+    let state: CatalogStageState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        HStack(spacing: 10) {
+            indicator
+                .frame(width: 16, height: 16)
+
+            Text(stage.title)
+                .font(.callout.weight(.medium))
+
+            Spacer(minLength: 8)
+
+            trailing
+                .font(.caption.monospacedDigit())
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+    }
+
+    @ViewBuilder
+    private var indicator: some View {
+        switch state {
+        case .pending:
+            Image(systemName: "circle.dotted")
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary.opacity(0.55))
+        case .loading:
+            if reduceMotion {
+                Image(systemName: "circle.dotted")
+                    .font(.system(size: 13))
+                    .foregroundStyle(Color.accentColor)
+            } else {
+                ProgressView()
+                    .controlSize(.small)
+            }
+        case .done:
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 13))
+                .foregroundStyle(.green)
+        case .failed:
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 13))
+                .foregroundStyle(.yellow)
+        }
+    }
+
+    @ViewBuilder
+    private var trailing: some View {
+        switch state {
+        case .pending:
+            Text("Waiting")
+                .foregroundStyle(.secondary)
+        case .loading:
+            Text("Loading…")
+                .foregroundStyle(.secondary)
+        case .done(let count):
+            Text(doneLabel(count))
+                .foregroundStyle(.secondary)
+        case .failed(let message):
+            Text(message.isEmpty ? "Failed" : message)
+                .foregroundStyle(.yellow.opacity(0.9))
+                .frame(maxWidth: 170, alignment: .trailing)
+                .help(message)
+        }
+    }
+
+    private func doneLabel(_ count: Int) -> String {
+        switch stage {
+        case .account:
+            return count > 0 ? "Connected" : "Ready"
+        case .channels:
+            return "\(count.formatted()) channels"
+        case .movies:
+            return "\(count.formatted()) movies"
+        case .series:
+            return "\(count.formatted()) series"
+        case .guide:
+            return "\(count.formatted()) programmes"
+        }
+    }
+}
+
+/// A continuous sweeping bar that reads as motion but becomes a static
+/// centered indicator when Reduce Motion is enabled.
+private struct IndeterminateActivityBar: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        GeometryReader { geometry in
+            let trackWidth = max(0, geometry.size.width)
+            let barWidth = min(trackWidth, max(44, trackWidth * 0.38))
+
+            if reduceMotion {
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.white.opacity(0.08))
+                    Capsule()
+                        .fill(Color.accentColor.opacity(0.75))
+                        .frame(width: barWidth)
+                        .offset(x: max(0, (trackWidth - barWidth) / 2))
+                }
+            } else {
+                TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
+                    let period = 1.4
+                    let remainder = timeline.date.timeIntervalSinceReferenceDate
+                        .truncatingRemainder(dividingBy: period)
+                    let phase = remainder / period
+                    let travel = trackWidth + barWidth
+                    let offset = -barWidth + CGFloat(phase) * travel
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.white.opacity(0.08))
+                        Capsule()
+                            .fill(
+                                LinearGradient(
+                                    colors: [
+                                        Color.accentColor.opacity(0.2),
+                                        Color.accentColor.opacity(0.9),
+                                        Color.accentColor.opacity(0.2)
+                                    ],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                            )
+                            .frame(width: barWidth)
+                            .offset(x: offset)
+                    }
                 }
             }
         }
-        .padding(28)
-        .frame(width: 340)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(.white.opacity(0.12)))
-        .shadow(color: .black.opacity(0.25), radius: 24, y: 10)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(.black.opacity(0.18))
-        .task {
-            withAnimation(.easeInOut(duration: 0.85).repeatForever(autoreverses: true)) {
-                pulse = true
-            }
-        }
+        .frame(height: 4)
+        .clipShape(Capsule())
+        .accessibilityHidden(true)
     }
 }
 

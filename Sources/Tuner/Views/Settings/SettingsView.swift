@@ -144,6 +144,29 @@ struct SettingsView: View {
                 }
             }
 
+            Section("Recordings") {
+                Toggle(
+                    "Convert recordings to MP4 automatically",
+                    isOn: Binding(
+                        get: { state.settings.autoConvertRecordingsToMP4 },
+                        set: { value in state.updateSettings { $0.autoConvertRecordingsToMP4 = value } }
+                    )
+                )
+
+                Toggle(
+                    "Delete the original .ts after a successful conversion",
+                    isOn: Binding(
+                        get: { state.settings.deleteOriginalTSAfterMP4Conversion },
+                        set: { value in state.updateSettings { $0.deleteOriginalTSAfterMP4Conversion = value } }
+                    )
+                )
+                .disabled(!state.settings.autoConvertRecordingsToMP4)
+
+                Text("MP4 exports remux video and audio without re-encoding. Original recordings are kept unless the delete option is on.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Section("Cache & Maintenance") {
                 HStack {
                     Text("Cached logos, posters, and Xtream catalogs")
@@ -155,18 +178,33 @@ struct SettingsView: View {
                 }
             }
 
+            Section("Diagnostics") {
+                HStack {
+                    Text("Playback event log at ~/Library/Logs/Tuner/playback.log")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Copy Playback Log") {
+                        PlaybackLog.shared.copyToClipboard()
+                    }
+                    Button("Reveal Log in Finder") {
+                        PlaybackLog.shared.revealLogInFinder()
+                    }
+                }
+            }
+
             Section("Keyboard Shortcuts") {
-                shortcutRow("Play / Pause", "Space")
-                shortcutRow("Mute / Unmute", "M")
-                shortcutRow("Video Fullscreen", "F / Esc")
-                shortcutRow("Previous / Next Channel", "↑ / ↓")
-                shortcutRow("Seek ±10s (VOD)", "← / →")
-                shortcutRow("Picture-in-Picture", "⌘P")
-                shortcutRow("Refresh Active Account", "⌘R")
-                shortcutRow("Add Account", "⌘N")
-                shortcutRow("Cycle Aspect Ratio", "⇧⌘A")
-                shortcutRow("Open in External Player", "⇧⌘O")
-                shortcutRow("Playlists", "⌘6")
+                ForEach(PlaybackKeyboard.shortcutGroups, id: \.group) { section in
+                    ForEach(section.shortcuts) { shortcut in
+                        shortcutRow(shortcut.action, shortcut.keys)
+                    }
+                }
+                HStack {
+                    Spacer()
+                    Button("Show All Keyboard Shortcuts…") {
+                        state.showKeyboardShortcuts()
+                    }
+                }
             }
 
             Section("About") {

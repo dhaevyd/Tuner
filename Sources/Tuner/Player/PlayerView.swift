@@ -6,28 +6,22 @@ import VLCKit
 
 struct SharedVideoSurfaceView: NSViewRepresentable {
     let engine: PlayerEngine
-    let activeBackend: PlaybackBackend
-    let aspectRatio: AspectRatioMode
+    let surface: PlayerSurface
     let isOwner: Bool
 
     func makeNSView(context: Context) -> VideoSlotNSView {
         let view = VideoSlotNSView()
-        if isOwner {
-            engine.attachVideoSurface(to: view)
-        }
+        engine.registerVideoSlot(view, for: surface)
         return view
     }
 
     func updateNSView(_ nsView: VideoSlotNSView, context: Context) {
-        if isOwner {
-            engine.attachVideoSurface(to: nsView)
-        } else {
-            engine.detachVideoSurface(from: nsView)
-        }
+        engine.refreshVideoSlot(nsView, for: surface, isOwner: isOwner)
     }
 
     static func dismantleNSView(_ nsView: VideoSlotNSView, coordinator: ()) {
-        // Don't stop playback when a SwiftUI view unmounts; only detach if still inside this slot.
+        // Don't stop playback when a SwiftUI view unmounts; move the shared video view out first.
+        nsView.engine?.unregisterVideoSlot(nsView)
         for sub in nsView.subviews {
             sub.removeFromSuperview()
         }
@@ -35,6 +29,9 @@ struct SharedVideoSurfaceView: NSViewRepresentable {
 }
 
 final class VideoSlotNSView: NSView {
+    weak var engine: PlayerEngine?
+    var surface: PlayerSurface?
+
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
@@ -43,6 +40,13 @@ final class VideoSlotNSView: NSView {
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    override var acceptsFirstResponder: Bool { true }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        engine?.videoSlotDidMoveToWindow(self)
     }
 
     override func layout() {
@@ -86,6 +90,7 @@ final class PlayerContainerNSView: NSView {
 
 struct PlayerStageView: View {
     @Environment(AppState.self) private var state
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let isCompact: Bool
     var surface: PlayerSurface = .inline
 
@@ -96,20 +101,16 @@ struct PlayerStageView: View {
     @State private var pendingSingleTapTask: Task<Void, Never>?
     @State private var tapFeedbackIcon: String?
     @State private var tapFeedbackTask: Task<Void, Never>?
-    @State private var osdMessage: (icon: String, text: String)?
-    @State private var osdTask: Task<Void, Never>?
-    @State private var dismissedUpNextForEpisodeID: String?
-    @State private var showStats = false
     @State private var showRecordPopover = false
     @State private var isScrubbing = false
-    @State private var scrubTime: TimeInterval = 0
+    @State private var hasPlaybackStarted = false
 
     private var engine: PlayerEngine { state.playerEngine }
     private var isSurfaceOwner: Bool {
         state.activePlayerSurface == surface
     }
     private var shouldDisplayHUD: Bool {
-        showControls || isFailed || showStats || showRecordPopover || isScrubbing || !engine.isPlaying
+        showControls || isFailed || state.isStreamInfoPopoverPresented || showRecordPopover || isScrubbing || !engine.isPlaying
     }
 
     var body: some View {
@@ -119,8 +120,7 @@ struct PlayerStageView: View {
             if let item = engine.currentItem {
                 SharedVideoSurfaceView(
                     engine: engine,
-                    activeBackend: engine.activeBackend,
-                    aspectRatio: engine.aspectRatio,
+                    surface: surface,
                     isOwner: isSurfaceOwner
                 )
 
@@ -129,22 +129,24 @@ struct PlayerStageView: View {
                     Color.clear
                         .contentShape(Rectangle())
                         .onTapGesture(count: 2) {
+                            state.releaseTextInputFocus()
                             pendingSingleTapTask?.cancel()
                             pendingSingleTapTask = nil
-                            if surface == .docked || surface == .miniPlayer {
+                            if surface == .miniPlayer {
                                 state.returnToPlayingSection()
                             } else {
                                 toggleFullscreen()
                             }
                         }
                         .onTapGesture(count: 1) {
+                            state.releaseTextInputFocus()
                             handleSingleTapOnVideo()
                         }
                 }
 
                 // Larger VOD transport controls stay centered for quick access,
                 // while the compact controls remain available in the HUD.
-                if isSurfaceOwner && !item.isLive && !isCompact && !isFailed {
+                if isSurfaceOwner && !item.isLive && !isCompact && !isFailed && engine.status != .ended {
                     HStack(spacing: 24) {
                         Button {
                             engine.skip(by: -10)
@@ -159,7 +161,7 @@ struct PlayerStageView: View {
                         .help("Back 10 seconds")
 
                         Button {
-                            engine.togglePlayPause()
+                            state.togglePlayback()
                             revealControls()
                         } label: {
                             Image(systemName: engine.isPlaying ? "pause.fill" : "play.fill")
@@ -205,7 +207,7 @@ struct PlayerStageView: View {
                     .animation(.easeInOut(duration: 0.18), value: centerControlsHovered)
                 }
 
-                if let feedbackIcon = tapFeedbackIcon {
+                if isSurfaceOwner, let feedbackIcon = tapFeedbackIcon {
                     Image(systemName: feedbackIcon)
                         .font(.system(size: isCompact ? 22 : 30, weight: .semibold))
                         .foregroundStyle(.white)
@@ -216,7 +218,7 @@ struct PlayerStageView: View {
                         .transition(.scale(scale: 0.8).combined(with: .opacity))
                 }
 
-                if let osd = osdMessage {
+                if isSurfaceOwner, let osd = engine.osdMessage {
                     VStack {
                         HStack(spacing: 8) {
                             Image(systemName: osd.icon)
@@ -233,42 +235,51 @@ struct PlayerStageView: View {
                         Spacer()
                     }
                     .allowsHitTesting(false)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
+                    .id(osd.id)
                 }
 
-                if !isCompact,
-                   let nextEp = upcomingNextEpisode(for: item) {
-                    VStack {
-                        Spacer()
-                        HStack {
-                            Spacer()
-                            upNextCard(episode: nextEp, remaining: max(0, engine.duration - engine.currentTime))
-                                .padding(.trailing, 18)
-                                .padding(.bottom, shouldDisplayHUD ? 86 : 22)
-                        }
-                    }
-                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                if isSurfaceOwner, !isCompact {
+                    UpNextOverlay(item: item, bottomPadding: shouldDisplayHUD ? 86 : 22)
                 }
 
-                if !isSurfaceOwner && surface == .inline && state.isMiniPlayerPresented {
-                    VStack(spacing: 12) {
-                        Image(systemName: "pip.fill")
-                            .font(.system(size: 36, weight: .light))
-                            .foregroundStyle(.secondary)
-                        Text("Playing in Picture-in-Picture")
-                            .font(.headline)
-                            .foregroundStyle(.secondary)
-                        Button("Return to Window") {
-                            state.toggleMiniPlayer()
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
-                } else {
+                if isSurfaceOwner {
+                    PlayerLoadingOverlay(
+                        item: item,
+                        isLoading: isPlaybackLoading,
+                        isCompact: isCompact,
+                        status: engine.status,
+                        statusMessage: engine.statusMessage
+                    )
                     statusOverlay(for: item)
 
                     if shouldDisplayHUD {
                         hudOverlay(for: item)
                             .transition(.opacity.animation(.easeInOut(duration: 0.2)))
+                    }
+                } else if surface == .inline {
+                    if state.isMiniPlayerPresented {
+                        VStack(spacing: 12) {
+                            Image(systemName: "pip.fill")
+                                .font(.system(size: 36, weight: .light))
+                                .foregroundStyle(.secondary)
+                            Text("Playing in Picture-in-Picture")
+                                .font(.headline)
+                                .foregroundStyle(.secondary)
+                            Button("Return to Window") {
+                                state.toggleMiniPlayer()
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                    } else {
+                        VStack(spacing: 12) {
+                            Image(systemName: "play.tv")
+                                .font(.system(size: 46, weight: .light))
+                                .foregroundStyle(.secondary)
+                            Text("Select a channel or title to start watching")
+                                .font(.headline)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
             } else {
@@ -303,18 +314,22 @@ struct PlayerStageView: View {
             }
         }
         .onAppear {
+            hasPlaybackStarted = isStartedStatus(engine.status)
             revealControls()
-            engine.onOSDMessage = { icon, text in
-                showOSD(icon: icon, text: text)
-            }
         }
         .onDisappear {
             hideTask?.cancel()
             pendingSingleTapTask?.cancel()
             tapFeedbackTask?.cancel()
-            osdTask?.cancel()
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: engine.osdMessage)
+        .onChange(of: engine.currentItem?.id) { _, _ in
+            hasPlaybackStarted = isStartedStatus(engine.status)
         }
         .onChange(of: engine.status) { _, newStatus in
+            if isStartedStatus(newStatus) {
+                hasPlaybackStarted = true
+            }
             if newStatus == .playing {
                 scheduleHide()
             } else {
@@ -322,13 +337,20 @@ struct PlayerStageView: View {
                 showControls = true
             }
         }
-        .onChange(of: showStats) { _, presented in
+        .onChange(of: state.isStreamInfoPopoverPresented) { _, presented in
             if !presented && engine.isPlaying {
                 scheduleHide()
             }
         }
         .onChange(of: isScrubbing) { _, scrubbing in
             if !scrubbing && engine.isPlaying {
+                scheduleHide()
+            }
+        }
+        .onChange(of: showRecordPopover) { _, showing in
+            if showing {
+                hideTask?.cancel()
+            } else if engine.isPlaying {
                 scheduleHide()
             }
         }
@@ -339,87 +361,122 @@ struct PlayerStageView: View {
         return false
     }
 
+    private var isPlaybackLoading: Bool {
+        engine.status == .loading || engine.status == .buffering
+    }
+
+    private func isStartedStatus(_ status: PlaybackStatus) -> Bool {
+        switch status {
+        case .playing, .paused, .ended:
+            return true
+        case .idle, .loading, .buffering, .failed:
+            return false
+        }
+    }
+
     @ViewBuilder
     private func statusOverlay(for item: PlayableItem) -> some View {
         switch engine.status {
         case .loading, .buffering:
-            VStack(spacing: 10) {
-                ProgressView()
-                    .controlSize(.large)
-                    .tint(.white)
-                Text(engine.status == .loading ? "Tuning \(item.title)…" : "Buffering…")
-                    .font(.caption)
-                    .foregroundStyle(.white.opacity(0.85))
-            }
-            .padding(18)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+            EmptyView()
+
+        case .ended:
+            PlaybackEndedOverlay(item: item)
 
         case .failed(let message):
-            VStack(spacing: 12) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 28))
-                    .foregroundStyle(.yellow)
-                Text("Playback Error")
-                    .font(.headline)
-                    .foregroundStyle(.white)
-                Text(message)
-                    .font(.caption)
-                    .foregroundStyle(.white.opacity(0.8))
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 420)
-                if let detail = engine.lastErrorDetail, !detail.isEmpty {
-                    Text(detail)
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.75))
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
-                        .frame(maxWidth: 460)
-                }
-                if item.isLikelyUnsupportedByAVPlayer {
-                    Text("Raw MPEG-TS/MKV streams play best in an external player (IINA, VLC, or mpv), or switch Xtream format to HLS (.m3u8) in Settings.")
+            if isCompact {
+                VStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 16))
+                        .foregroundStyle(.yellow)
+                    Text("Playback Error")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                    Text(message)
                         .font(.caption2)
-                        .foregroundStyle(.white.opacity(0.65))
+                        .foregroundStyle(.white.opacity(0.8))
                         .multilineTextAlignment(.center)
-                        .frame(maxWidth: 420)
-                }
-                HStack(spacing: 10) {
+                        .lineLimit(2)
                     Button {
-                        engine.reload()
+                        state.reloadPlayback()
                     } label: {
                         Label("Retry", systemImage: "arrow.clockwise")
+                            .font(.caption)
                     }
                     .buttonStyle(.borderedProminent)
-
-                    let altBackend: PlaybackBackend = engine.activeBackend == .vlc ? .avPlayer : .vlc
-                    Button {
-                        engine.reload(withBackend: altBackend)
-                    } label: {
-                        Label("Try \(altBackend.shortName)", systemImage: "arrow.triangle.2.circlepath")
+                    .controlSize(.small)
+                }
+                .padding(12)
+                .frame(maxWidth: 230)
+                .background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.white.opacity(0.14)))
+            } else {
+                VStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 28))
+                        .foregroundStyle(.yellow)
+                    Text("Playback Error")
+                        .font(.headline)
+                        .foregroundStyle(.white)
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.8))
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 420)
+                    if let detail = engine.lastErrorDetail, !detail.isEmpty {
+                        Text(detail)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.75))
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                            .frame(maxWidth: 460)
                     }
-                    .buttonStyle(.bordered)
-
-                    Button {
-                        state.openInExternalPlayer(item)
-                    } label: {
-                        Label("Open in External Player", systemImage: "arrow.up.right.square")
+                    if item.isLikelyUnsupportedByAVPlayer {
+                        Text("Raw MPEG-TS/MKV streams play best in an external player (IINA, VLC, or mpv), or switch Xtream format to HLS (.m3u8) in Settings.")
+                            .font(.caption2)
+                            .foregroundStyle(.white.opacity(0.65))
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 420)
                     }
-                    .buttonStyle(.bordered)
-
-                    if item.isLive && item.streamURL.path.lowercased().hasSuffix(".m3u8") {
+                    HStack(spacing: 10) {
                         Button {
-                            state.openAsMPEGTSInExternalPlayer(item)
+                            state.reloadPlayback()
                         } label: {
-                            Label("Try .ts Externally", systemImage: "film.stack")
+                            Label("Retry", systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(.borderedProminent)
+
+                        let altBackend: PlaybackBackend = engine.activeBackend == .vlc ? .avPlayer : .vlc
+                        Button {
+                            state.reloadPlayback(withBackend: altBackend)
+                        } label: {
+                            Label("Try \(altBackend.shortName)", systemImage: "arrow.triangle.2.circlepath")
                         }
                         .buttonStyle(.bordered)
+
+                        Button {
+                            state.openInExternalPlayer(item)
+                        } label: {
+                            Label("Open in External Player", systemImage: "arrow.up.right.square")
+                        }
+                        .buttonStyle(.bordered)
+
+                        if item.isLive && item.streamURL.path.lowercased().hasSuffix(".m3u8") {
+                            Button {
+                                state.openAsMPEGTSInExternalPlayer(item)
+                            } label: {
+                                Label("Try .ts Externally", systemImage: "film.stack")
+                            }
+                            .buttonStyle(.bordered)
+                        }
                     }
                 }
+                .padding(22)
+                .background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 16))
+                .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(.white.opacity(0.14)))
             }
-            .padding(22)
-            .background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 16))
-            .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(.white.opacity(0.14)))
 
         default:
             EmptyView()
@@ -430,7 +487,7 @@ struct PlayerStageView: View {
         VStack(spacing: 0) {
             // Top bar
             HStack(spacing: 10) {
-                if surface != .miniPlayer && surface != .docked {
+                if surface != .miniPlayer {
                     Button {
                         handleBackAction(for: item)
                     } label: {
@@ -459,13 +516,8 @@ struct PlayerStageView: View {
                             Circle()
                                 .fill(.red)
                                 .frame(width: 7, height: 7)
-                            if let limit = engine.recordingLimitSeconds {
-                                Text("REC \(formatTime(engine.recordingElapsedSeconds)) / \(formatTime(limit))")
-                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            } else {
-                                Text("REC \(formatTime(engine.recordingElapsedSeconds))")
-                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            }
+                            Text("REC \(formatTime(engine.recordingElapsedSeconds))")
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
                         }
                         .foregroundStyle(.white)
                         .padding(.horizontal, 8)
@@ -510,34 +562,23 @@ struct PlayerStageView: View {
                 Spacer()
 
                 if !isCompact {
-                    if item.isLive {
-                        Button {
-                            if engine.isRecording {
-                                engine.stopRecording()
-                            } else {
-                                showRecordPopover.toggle()
-                            }
-                        } label: {
-                            Image(systemName: engine.isRecording ? "stop.circle.fill" : "record.circle")
-                                .font(.system(size: 14))
-                                .foregroundStyle(engine.isRecording ? .red : .white)
-                        }
-                        .buttonStyle(HUDIconButtonStyle())
-                        .help(engine.isRecording ? "Stop Recording" : "Record Live TV")
-                        .popover(isPresented: $showRecordPopover, arrowEdge: .bottom) {
-                            recordLimitPopover(for: item)
-                        }
-                    }
-
                     Button {
-                        showStats.toggle()
+                        state.isStreamInfoPopoverPresented.toggle()
                     } label: {
                         Image(systemName: "info.circle")
                             .font(.system(size: 14))
                     }
                     .buttonStyle(HUDIconButtonStyle())
-                    .help("Stream Info")
-                    .popover(isPresented: $showStats, arrowEdge: .bottom) {
+                    .help("Stream Info (I)")
+                    .popover(
+                        isPresented: Binding(
+                            get: { isSurfaceOwner && state.isStreamInfoPopoverPresented },
+                            set: { newValue in
+                                if isSurfaceOwner { state.isStreamInfoPopoverPresented = newValue }
+                            }
+                        ),
+                        arrowEdge: .bottom
+                    ) {
                         statsPopover
                     }
 
@@ -551,7 +592,7 @@ struct PlayerStageView: View {
                     .help("Open in External Player (IINA / VLC / mpv)")
                 }
 
-                if surface == .docked || surface == .miniPlayer {
+                if surface == .miniPlayer {
                     Button {
                         state.returnToPlayingSection()
                     } label: {
@@ -604,42 +645,10 @@ struct PlayerStageView: View {
 
             Spacer()
 
-            // Bottom transport bar
-            VStack(spacing: 8) {
-                if engine.isSeekable && engine.duration > 0 {
-                    HStack(spacing: 8) {
-                        Text(formatTime(isScrubbing ? scrubTime : engine.currentTime))
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.white.opacity(0.85))
-                            .frame(minWidth: 42, alignment: .trailing)
-                        Slider(
-                            value: Binding(
-                                get: { isScrubbing ? scrubTime : min(engine.duration, max(0, engine.currentTime)) },
-                                set: { newVal in
-                                    scrubTime = newVal
-                                    if !isScrubbing {
-                                        engine.seek(to: newVal)
-                                    }
-                                }
-                            ),
-                            in: 0...max(1, engine.duration),
-                            onEditingChanged: { editing in
-                                if editing {
-                                    scrubTime = engine.currentTime
-                                    isScrubbing = true
-                                } else {
-                                    engine.seek(to: scrubTime)
-                                    isScrubbing = false
-                                }
-                            }
-                        )
-                        .tint(.accentColor)
-                        Text(formatTime(engine.duration))
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.white.opacity(0.85))
-                            .frame(minWidth: 42, alignment: .leading)
-                    }
-                }
+            if hasPlaybackStarted {
+                // Bottom transport bar
+                VStack(spacing: 8) {
+                PlaybackScrubberRow(engine: engine, isScrubbing: $isScrubbing)
 
                 HStack(spacing: 12) {
                     if item.isLive && !isCompact {
@@ -666,7 +675,7 @@ struct PlayerStageView: View {
                     }
 
                     Button {
-                        engine.togglePlayPause()
+                        state.togglePlayback()
                     } label: {
                         Image(systemName: engine.isPlaying ? "pause.fill" : "play.fill")
                             .font(.system(size: 16))
@@ -682,6 +691,10 @@ struct PlayerStageView: View {
                     }
                     .buttonStyle(HUDIconButtonStyle())
                     .help("Stop Playback")
+
+                    if item.isLive && !isCompact {
+                        recordTransportControl(for: item)
+                    }
 
                     if item.isLive && !isCompact {
                         Button {
@@ -727,7 +740,7 @@ struct PlayerStageView: View {
                     }
 
                     Button {
-                        engine.reload()
+                        state.reloadPlayback()
                     } label: {
                         Image(systemName: "arrow.clockwise")
                             .font(.system(size: 13))
@@ -861,7 +874,61 @@ struct PlayerStageView: View {
                     endPoint: .bottom
                 )
             )
+            }
         }
+    }
+
+    @ViewBuilder
+    private func recordTransportControl(for item: PlayableItem) -> some View {
+        let isVLC = engine.activeBackend == .vlc
+        Button {
+            if engine.isRecording {
+                engine.stopRecording()
+            } else if isVLC {
+                showRecordPopover.toggle()
+            }
+        } label: {
+            if engine.isRecording {
+                HStack(spacing: 5) {
+                    Image(systemName: "stop.fill")
+                        .font(.system(size: 10))
+                    Text(recordingLabel)
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(.red.opacity(0.82), in: Capsule())
+            } else {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(isVLC ? Color.red : Color.red.opacity(0.4))
+                        .frame(width: 8, height: 8)
+                    Text("REC")
+                        .font(.system(size: 10, weight: .bold))
+                }
+                .foregroundStyle(isVLC ? .white : .white.opacity(0.45))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(.white.opacity(0.10), in: Capsule())
+            }
+        }
+        .buttonStyle(.plain)
+        .disabled(!isVLC && !engine.isRecording)
+        .help(!isVLC
+              ? "Recording requires the VLCKit playback engine"
+              : (engine.isRecording ? "Stop Recording (R)" : "Record Live TV (R)"))
+        .popover(isPresented: $showRecordPopover, arrowEdge: .top) {
+            recordLimitPopover(for: item)
+        }
+    }
+
+    private var recordingLabel: String {
+        let elapsed = formatTime(engine.recordingElapsedSeconds)
+        if let limit = engine.recordingLimitSeconds {
+            return "REC \(elapsed) / \(formatTime(limit))"
+        }
+        return "REC \(elapsed)"
     }
 
     private func recordLimitPopover(for item: PlayableItem) -> some View {
@@ -938,6 +1005,15 @@ struct PlayerStageView: View {
             }
             statRow("User-Agent", engine.activeUserAgentLabel)
             statRow("URL", engine.activeURLLabel)
+            Divider()
+            Button {
+                PlaybackLog.shared.copyToClipboard()
+            } label: {
+                Label("Copy Playback Log", systemImage: "doc.on.doc")
+                    .font(.caption)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
         }
         .padding(14)
         .frame(width: 260)
@@ -974,87 +1050,25 @@ struct PlayerStageView: View {
             try? await Task.sleep(nanoseconds: 220_000_000)
             guard !Task.isCancelled else { return }
             switch engine.status {
-            case .playing, .paused, .buffering:
-                let willPause = engine.isPlaying
-                engine.togglePlayPause()
-                showTapFeedback(icon: willPause ? "pause.fill" : "play.fill")
+            case .playing:
+                state.togglePlayback()
+                showTapFeedback(icon: "pause.fill")
+                revealControls()
+            case .paused:
+                state.togglePlayback()
+                showTapFeedback(icon: "play.fill")
+                revealControls()
+            case .buffering where engine.isMidStreamBuffering:
+                // Mid-stream buffering can be paused by the user.
+                state.togglePlayback()
+                showTapFeedback(icon: "pause.fill")
+                revealControls()
+            case .loading, .buffering:
+                // Initial loading: togglePlayback posts the Loading… OSD; do not flash play.fill.
+                state.togglePlayback()
                 revealControls()
             default:
                 revealControls()
-            }
-        }
-    }
-
-    private func upcomingNextEpisode(for item: PlayableItem) -> VODEpisode? {
-        guard state.settings.autoPlayNextEpisode,
-              item.kind == .series,
-              dismissedUpNextForEpisodeID != item.id,
-              engine.duration > 60,
-              engine.currentTime >= engine.duration - 25 else {
-            return nil
-        }
-        return state.nextEpisodeForCurrentPlayback()
-    }
-
-    private func upNextCard(episode: VODEpisode, remaining: TimeInterval) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("UP NEXT IN \(max(1, Int(remaining.rounded())))s")
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button {
-                    dismissedUpNextForEpisodeID = engine.currentItem?.id
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-            }
-
-            Text("\(episode.codeLabel) · \(episode.title)")
-                .font(.callout.weight(.semibold))
-                .foregroundStyle(.white)
-                .lineLimit(2)
-
-            HStack(spacing: 8) {
-                Button {
-                    state.playNextEpisode(episode)
-                } label: {
-                    Label("Play Next", systemImage: "play.fill")
-                        .font(.caption.weight(.semibold))
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-
-                Button("Cancel") {
-                    dismissedUpNextForEpisodeID = engine.currentItem?.id
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
-        }
-        .padding(14)
-        .frame(width: 270)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(.white.opacity(0.18), lineWidth: 1)
-        )
-        .shadow(color: .black.opacity(0.55), radius: 16, y: 8)
-    }
-
-    private func showOSD(icon: String, text: String) {
-        osdTask?.cancel()
-        withAnimation(.easeOut(duration: 0.15)) {
-            osdMessage = (icon, text)
-        }
-        osdTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 1_200_000_000)
-            guard !Task.isCancelled else { return }
-            withAnimation(.easeIn(duration: 0.2)) {
-                osdMessage = nil
             }
         }
     }
@@ -1087,7 +1101,7 @@ struct PlayerStageView: View {
         guard engine.isPlaying else { return }
         hideTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
-            guard !Task.isCancelled, engine.isPlaying, !isFailed, !showStats, !isScrubbing else { return }
+            guard !Task.isCancelled, engine.isPlaying, !isFailed, !state.isStreamInfoPopoverPresented, !showRecordPopover, !isScrubbing else { return }
             withAnimation(.easeInOut(duration: 0.25)) {
                 showControls = false
             }
@@ -1130,6 +1144,306 @@ struct PlayerStageView: View {
             return String(format: "%d:%02d:%02d", h, m, s)
         }
         return String(format: "%d:%02d", m, s)
+    }
+}
+
+private struct PlayerLoadingOverlay: View {
+    let item: PlayableItem
+    let isLoading: Bool
+    let isCompact: Bool
+    let status: PlaybackStatus
+    let statusMessage: String?
+
+    @State private var isVisible = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private struct TaskKey: Equatable {
+        let itemID: String
+        let isLoading: Bool
+    }
+
+    private var taskKey: TaskKey {
+        TaskKey(itemID: item.id, isLoading: isLoading)
+    }
+
+    private var statusLine: String {
+        if let statusMessage, !statusMessage.isEmpty {
+            return statusMessage
+        }
+        return status == .loading ? "Tuning \(item.title)…" : "Buffering…"
+    }
+
+    var body: some View {
+        content
+            .opacity(isVisible ? 1 : 0)
+            .allowsHitTesting(false)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: isVisible)
+            .task(id: taskKey) {
+                if !isLoading {
+                    isVisible = false
+                    return
+                }
+                isVisible = false
+                do {
+                    try await Task.sleep(nanoseconds: 300_000_000)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                isVisible = true
+            }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if isCompact {
+            VStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(.white)
+                Text(statusLine)
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.9))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 10))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ZStack {
+                artworkBackdrop
+                Color.black.opacity(0.32)
+
+                VStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.large)
+                        .tint(.white)
+                    Text(item.title)
+                        .font(.headline)
+                        .foregroundStyle(.white)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 420)
+                    Text(statusLine)
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.8))
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+                        .frame(maxWidth: 420)
+                }
+                .padding(18)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    @ViewBuilder
+    private var artworkBackdrop: some View {
+        if item.isLive || item.kind == .catchup {
+            CachedImageView(
+                url: item.artworkURL,
+                fallbackText: String(item.title.prefix(2)).uppercased(),
+                contentMode: .fit,
+                cornerRadius: 12,
+                targetSize: CGSize(width: 200, height: 120)
+            )
+            .frame(width: 180, height: 110)
+            .opacity(0.45)
+            .blur(radius: 5)
+        } else if let artworkURL = item.artworkURL {
+            GeometryReader { geometry in
+                CachedImageView(
+                    url: artworkURL,
+                    fallbackText: item.title,
+                    contentMode: .fill,
+                    cornerRadius: 0,
+                    targetSize: geometry.size
+                )
+                .frame(width: geometry.size.width, height: geometry.size.height)
+                .clipped()
+                .blur(radius: 28)
+                .opacity(0.38)
+            }
+        }
+    }
+}
+
+private struct PlaybackScrubberRow: View {
+    let engine: PlayerEngine
+    @Binding var isScrubbing: Bool
+    @State private var scrubTime: TimeInterval = 0
+
+    var body: some View {
+        if engine.isSeekable && engine.duration > 0 {
+            HStack(spacing: 8) {
+                Text(formatTime(isScrubbing ? scrubTime : engine.currentTime))
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .frame(minWidth: 42, alignment: .trailing)
+                Slider(
+                    value: Binding(
+                        get: { isScrubbing ? scrubTime : min(engine.duration, max(0, engine.currentTime)) },
+                        set: { newVal in
+                            scrubTime = newVal
+                            if !isScrubbing {
+                                engine.seek(to: newVal)
+                            }
+                        }
+                    ),
+                    in: 0...max(1, engine.duration),
+                    onEditingChanged: { editing in
+                        if editing {
+                            scrubTime = engine.currentTime
+                            isScrubbing = true
+                        } else {
+                            engine.seek(to: scrubTime)
+                            isScrubbing = false
+                        }
+                    }
+                )
+                .tint(.accentColor)
+                Text(formatTime(engine.duration))
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .frame(minWidth: 42, alignment: .leading)
+            }
+        }
+    }
+
+    private func formatTime(_ seconds: TimeInterval) -> String {
+        guard seconds.isFinite && seconds >= 0 else { return "0:00" }
+        let total = Int(seconds)
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        if h > 0 {
+            return String(format: "%d:%02d:%02d", h, m, s)
+        }
+        return String(format: "%d:%02d", m, s)
+    }
+}
+
+private struct UpNextOverlay: View {
+    @Environment(AppState.self) private var state
+    let item: PlayableItem
+    let bottomPadding: CGFloat
+    private var engine: PlayerEngine { state.playerEngine }
+
+    var body: some View {
+        if let nextEp = upcomingNextEpisode(for: item) {
+            VStack {
+                Spacer()
+                HStack {
+                    Spacer()
+                    upNextCard(episode: nextEp, remaining: max(0, engine.duration - engine.currentTime))
+                        .padding(.trailing, 18)
+                        .padding(.bottom, bottomPadding)
+                }
+            }
+            .transition(.move(edge: .trailing).combined(with: .opacity))
+        }
+    }
+
+    private func upcomingNextEpisode(for item: PlayableItem) -> VODEpisode? {
+        guard state.settings.autoPlayNextEpisode,
+              item.kind == .series,
+              state.dismissedUpNextEpisodeID != item.id,
+              engine.duration > 60,
+              engine.currentTime >= engine.duration - 25 else {
+            return nil
+        }
+        return state.nextEpisodeForCurrentPlayback()
+    }
+
+    private func upNextCard(episode: VODEpisode, remaining: TimeInterval) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("UP NEXT IN \(max(1, Int(remaining.rounded())))s")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    if let currentID = engine.currentItem?.id {
+                        state.dismissUpNext(forEpisodeID: currentID)
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+
+            Text("\(episode.codeLabel) · \(episode.title)")
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(.white)
+                .lineLimit(2)
+
+            HStack(spacing: 8) {
+                Button {
+                    state.playNextEpisode(episode)
+                } label: {
+                    Label("Play Next", systemImage: "play.fill")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+
+                Button("Cancel") {
+                    if let currentID = engine.currentItem?.id {
+                        state.dismissUpNext(forEpisodeID: currentID)
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .padding(14)
+        .frame(width: 270)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(.white.opacity(0.18), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.55), radius: 16, y: 8)
+    }
+}
+
+private struct PlaybackEndedOverlay: View {
+    @Environment(AppState.self) private var state
+    let item: PlayableItem
+    private var engine: PlayerEngine { state.playerEngine }
+
+    var body: some View {
+        if !isUpNextShowing {
+            VStack(spacing: 12) {
+                Button {
+                    state.togglePlayback()
+                } label: {
+                    Label("Replay", systemImage: "arrow.counterclockwise")
+                        .font(.system(size: 15, weight: .semibold))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 4)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+            }
+            .padding(22)
+            .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 16))
+            .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(.white.opacity(0.14)))
+        }
+    }
+
+    private var isUpNextShowing: Bool {
+        guard state.settings.autoPlayNextEpisode,
+              item.kind == .series,
+              state.dismissedUpNextEpisodeID != item.id,
+              engine.duration > 60,
+              engine.currentTime >= engine.duration - 25 else {
+            return false
+        }
+        return state.nextEpisodeForCurrentPlayback() != nil
     }
 }
 

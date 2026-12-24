@@ -272,6 +272,18 @@ public struct VODSeriesDetails: Sendable {
     }
 }
 
+public extension Sequence where Element: Identifiable {
+    /// De-duplicates elements by `id`, keeping the first occurrence and preserving order.
+    func deduplicatedByID() -> [Element] {
+        var seen = Set<Element.ID>()
+        var result: [Element] = []
+        for element in self where seen.insert(element.id).inserted {
+            result.append(element)
+        }
+        return result
+    }
+}
+
 public struct WatchHistoryEntry: Identifiable, Hashable, Codable, Sendable {
     public let id: String
     public let item: PlayableItem

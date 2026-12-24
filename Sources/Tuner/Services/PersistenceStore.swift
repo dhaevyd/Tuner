@@ -252,6 +252,11 @@ struct AppSettings: Codable, Sendable, Equatable {
     var autoRefreshEPGHours: Int = 12
     var autoFallbackToExternalPlayer: Bool = false
     var showChannelNumbers: Bool = true
+    var volume: Float = 1.0
+    var isMuted: Bool = false
+    var aspectRatio: AspectRatioMode = .fit
+    var autoConvertRecordingsToMP4: Bool = false
+    var deleteOriginalTSAfterMP4Conversion: Bool = false
 
     init() {}
 
@@ -267,6 +272,11 @@ struct AppSettings: Codable, Sendable, Equatable {
         autoRefreshEPGHours = (try? c.decode(Int.self, forKey: .autoRefreshEPGHours)) ?? 12
         autoFallbackToExternalPlayer = (try? c.decode(Bool.self, forKey: .autoFallbackToExternalPlayer)) ?? false
         showChannelNumbers = (try? c.decode(Bool.self, forKey: .showChannelNumbers)) ?? true
+        volume = min(1, max(0, (try? c.decode(Float.self, forKey: .volume)) ?? 1.0))
+        isMuted = (try? c.decode(Bool.self, forKey: .isMuted)) ?? false
+        aspectRatio = (try? c.decode(AspectRatioMode.self, forKey: .aspectRatio)) ?? .fit
+        autoConvertRecordingsToMP4 = (try? c.decode(Bool.self, forKey: .autoConvertRecordingsToMP4)) ?? false
+        deleteOriginalTSAfterMP4Conversion = (try? c.decode(Bool.self, forKey: .deleteOriginalTSAfterMP4Conversion)) ?? false
     }
 }
 
@@ -292,6 +302,10 @@ final class PersistenceStore {
     private let fileManager = FileManager.default
     private let baseDirectory: URL
     private let catalogDirectory: URL
+    private let writeQueue = DispatchQueue(label: "com.tuner.persistence.write", qos: .utility)
+    private let pendingLock = NSLock()
+    private var pendingWrites: [String: () -> Void] = [:]
+    private var isWriteWorkerScheduled = false
 
     private let encoder: JSONEncoder = {
         let enc = JSONEncoder()
@@ -319,6 +333,7 @@ final class PersistenceStore {
     private var playlistsURL: URL { baseDirectory.appendingPathComponent("playlists.json") }
     private var historyURL: URL { baseDirectory.appendingPathComponent("history.json") }
     private var settingsURL: URL { baseDirectory.appendingPathComponent("settings.json") }
+    private var streamShapesURL: URL { baseDirectory.appendingPathComponent("stream_shapes.json") }
 
     private func catalogURL(for accountID: UUID) -> URL {
         catalogDirectory.appendingPathComponent("\(accountID.uuidString).json")
@@ -329,7 +344,7 @@ final class PersistenceStore {
     }
 
     func saveAccounts(_ accounts: [XtreamAccount]) {
-        write(accounts, to: accountsURL)
+        enqueueWrite(accounts, to: accountsURL)
     }
 
     func loadFavoriteIDs() -> Set<String> {
@@ -337,7 +352,7 @@ final class PersistenceStore {
     }
 
     func saveFavoriteIDs(_ ids: Set<String>) {
-        write(Array(ids).sorted(), to: favoritesURL)
+        enqueueWrite(Array(ids).sorted(), to: favoritesURL)
     }
 
     func loadPlaylists() -> [UserPlaylist] {
@@ -345,7 +360,7 @@ final class PersistenceStore {
     }
 
     func savePlaylists(_ playlists: [UserPlaylist]) {
-        write(playlists, to: playlistsURL)
+        enqueueWrite(playlists, to: playlistsURL)
     }
 
     func loadHistory() -> [WatchHistoryEntry] {
@@ -353,7 +368,7 @@ final class PersistenceStore {
     }
 
     func saveHistory(_ history: [WatchHistoryEntry]) {
-        write(history, to: historyURL)
+        enqueueWrite(history, to: historyURL)
     }
 
     func loadSettings() -> AppSettings {
@@ -366,24 +381,70 @@ final class PersistenceStore {
     }
 
     func saveSettings(_ settings: AppSettings) {
-        write(settings, to: settingsURL)
+        enqueueWrite(settings, to: settingsURL)
     }
 
-    func loadCatalog(for accountID: UUID) -> CachedCatalog? {
-        read(CachedCatalog.self, from: catalogURL(for: accountID))
+    /// Per-account remembered stream shapes (live and VOD separately). Stored in its own file
+    /// so older files without this key continue to decode untouched.
+    func loadStreamShapes() -> [UUID: AccountStreamShapeMemory] {
+        let raw = read([String: AccountStreamShapeMemory].self, from: streamShapesURL) ?? [:]
+        var result: [UUID: AccountStreamShapeMemory] = [:]
+        for (key, value) in raw {
+            if let id = UUID(uuidString: key) { result[id] = value }
+        }
+        return result
+    }
+
+    func saveStreamShapes(_ shapes: [UUID: AccountStreamShapeMemory]) {
+        var raw: [String: AccountStreamShapeMemory] = [:]
+        for (id, value) in shapes {
+            raw[id.uuidString] = value
+        }
+        enqueueWrite(raw, to: streamShapesURL)
+    }
+
+    /// Reads and decodes the catalog off the main thread so launch and account
+    /// switches never block the first frame on a multi-megabyte JSON cache.
+    func loadCatalogAsync(for accountID: UUID) async -> CachedCatalog? {
+        let url = catalogURL(for: accountID)
+        return await Task.detached(priority: .userInitiated) {
+            guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            return try? decoder.decode(CachedCatalog.self, from: data)
+        }.value
     }
 
     func saveCatalog(_ catalog: CachedCatalog, for accountID: UUID) {
-        write(catalog, to: catalogURL(for: accountID))
+        enqueueWrite(catalog, to: catalogURL(for: accountID))
     }
 
     func deleteCatalog(for accountID: UUID) {
-        try? fileManager.removeItem(at: catalogURL(for: accountID))
+        let url = catalogURL(for: accountID)
+        pendingLock.lock()
+        pendingWrites.removeValue(forKey: url.path)
+        pendingLock.unlock()
+        writeQueue.sync {
+            try? self.fileManager.removeItem(at: url)
+        }
     }
 
     func clearAllCaches() {
-        try? fileManager.removeItem(at: catalogDirectory)
-        try? fileManager.createDirectory(at: catalogDirectory, withIntermediateDirectories: true)
+        let catalogPrefix = catalogDirectory.path
+        pendingLock.lock()
+        pendingWrites = pendingWrites.filter { !$0.key.hasPrefix(catalogPrefix) }
+        pendingLock.unlock()
+        writeQueue.sync {
+            try? self.fileManager.removeItem(at: self.catalogDirectory)
+            try? self.fileManager.createDirectory(at: self.catalogDirectory, withIntermediateDirectories: true)
+        }
+    }
+
+    /// Blocks until every queued write has been persisted. Use at app termination.
+    func flushPendingWrites() {
+        writeQueue.sync {
+            self.drainPendingWrites()
+        }
     }
 
     private func read<T: Decodable>(_ type: T.Type, from url: URL) -> T? {
@@ -394,5 +455,38 @@ final class PersistenceStore {
     private func write<T: Encodable>(_ value: T, to url: URL) {
         guard let data = try? encoder.encode(value) else { return }
         try? data.write(to: url, options: .atomic)
+    }
+
+    private func enqueueWrite<T: Encodable>(_ value: T, to url: URL) {
+        let key = url.path
+        pendingLock.lock()
+        pendingWrites[key] = { [weak self] in
+            self?.write(value, to: url)
+        }
+        let shouldSchedule = !isWriteWorkerScheduled
+        if shouldSchedule { isWriteWorkerScheduled = true }
+        pendingLock.unlock()
+        if shouldSchedule {
+            writeQueue.async { [weak self] in
+                self?.drainPendingWrites()
+            }
+        }
+    }
+
+    private func drainPendingWrites() {
+        while true {
+            pendingLock.lock()
+            if pendingWrites.isEmpty {
+                isWriteWorkerScheduled = false
+                pendingLock.unlock()
+                return
+            }
+            let batch = pendingWrites
+            pendingWrites.removeAll()
+            pendingLock.unlock()
+            for work in batch.values {
+                work()
+            }
+        }
     }
 }

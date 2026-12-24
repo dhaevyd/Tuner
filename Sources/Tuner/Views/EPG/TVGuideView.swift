@@ -36,13 +36,20 @@ struct TVGuideView: View {
             Divider()
 
             if state.epgDatabase.isEmpty {
-                EmptyStateView(
-                    systemImage: "calendar.badge.exclamationmark",
-                    title: state.isSyncingEPG ? "Downloading TV Guide…" : "No XMLTV Guide Loaded",
-                    message: "Full timeline guide uses your Xtream server's xmltv.php endpoint. You can also view instant per-channel schedules inside Live TV.",
-                    actionTitle: state.isSyncingEPG ? nil : "Download XMLTV",
-                    action: state.isSyncingEPG ? nil : { state.startEPGSync() }
-                )
+                if state.isCatalogLoading || state.isSyncing || state.isSyncingEPG {
+                    CatalogLoadingView(
+                        status: state.syncStatusText,
+                        stages: state.syncStageStates
+                    )
+                } else {
+                    EmptyStateView(
+                        systemImage: "calendar.badge.exclamationmark",
+                        title: "No XMLTV Guide Loaded",
+                        message: "Full timeline guide uses your Xtream server's xmltv.php endpoint. You can also view instant per-channel schedules inside Live TV.",
+                        actionTitle: "Download XMLTV",
+                        action: { state.startEPGSync() }
+                    )
+                }
             } else {
                 ScrollView(.vertical) {
                     HStack(alignment: .top, spacing: 0) {
@@ -136,8 +143,13 @@ struct TVGuideView: View {
 
     private func channelCell(_ channel: LiveChannel) -> some View {
         HStack(spacing: 8) {
-            CachedImageView(url: channel.logoURL, fallbackText: channel.initials, cornerRadius: 5)
-                .frame(width: 32, height: 32)
+            CachedImageView(
+                url: channel.logoURL,
+                fallbackText: channel.initials,
+                cornerRadius: 5,
+                targetSize: CGSize(width: 32, height: 32)
+            )
+            .frame(width: 32, height: 32)
             Text(channel.name)
                 .font(.system(size: 12, weight: .medium))
                 .lineLimit(2)
@@ -153,12 +165,10 @@ struct TVGuideView: View {
         .overlay(Divider(), alignment: .bottom)
         .contentShape(Rectangle())
         .onTapGesture {
-            state.selectedSection = .liveTV
             state.playLiveChannel(channel)
         }
         .contextMenu {
             Button {
-                state.selectedSection = .liveTV
                 state.playLiveChannel(channel)
             } label: {
                 Label("Watch Live", systemImage: "play.fill")
@@ -264,7 +274,6 @@ struct TVGuideView: View {
                 if live {
                     Button {
                         selectedProgram = nil
-                        state.selectedSection = .liveTV
                         state.playLiveChannel(channel)
                     } label: {
                         Label("Watch Live", systemImage: "play.fill")

@@ -243,7 +243,8 @@ struct PlaylistsView: View {
                                 CachedImageView(
                                     url: item.artworkURL,
                                     fallbackText: String(item.title.prefix(2)).uppercased(),
-                                    cornerRadius: 6
+                                    cornerRadius: 6,
+                                    targetSize: CGSize(width: 44, height: 36)
                                 )
                                 .frame(width: 44, height: 36)
 
@@ -352,8 +353,12 @@ struct FavoritesView: View {
                             LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 12)], spacing: 12) {
                                 ForEach(favChannels) { channel in
                                     HStack(spacing: 10) {
-                                        CachedImageView(url: channel.logoURL, fallbackText: channel.initials)
-                                            .frame(width: 42, height: 42)
+                                        CachedImageView(
+                                            url: channel.logoURL,
+                                            fallbackText: channel.initials,
+                                            targetSize: CGSize(width: 42, height: 42)
+                                        )
+                                        .frame(width: 42, height: 42)
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text(channel.name)
                                                 .font(.callout.weight(.medium))
@@ -375,12 +380,10 @@ struct FavoritesView: View {
                                     .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
                                     .contentShape(Rectangle())
                                     .onTapGesture {
-                                        state.selectedSection = .liveTV
                                         state.playLiveChannel(channel)
                                     }
                                     .contextMenu {
                                         Button {
-                                            state.selectedSection = .liveTV
                                             state.playLiveChannel(channel)
                                         } label: {
                                             Label("Play", systemImage: "play.fill")
@@ -410,8 +413,14 @@ struct FavoritesView: View {
                             LazyVGrid(columns: [GridItem(.adaptive(minimum: 150, maximum: 180), spacing: 14)], spacing: 14) {
                                 ForEach(favMovies) { movie in
                                     VStack(alignment: .leading, spacing: 6) {
-                                        CachedImageView(url: movie.posterURL, fallbackText: movie.name, contentMode: .fill, cornerRadius: 10)
-                                            .aspectRatio(2 / 3, contentMode: .fit)
+                                        CachedImageView(
+                                            url: movie.posterURL,
+                                            fallbackText: movie.name,
+                                            contentMode: .fill,
+                                            cornerRadius: 10,
+                                            targetSize: CGSize(width: 180, height: 270)
+                                        )
+                                        .aspectRatio(2 / 3, contentMode: .fit)
                                         Text(movie.name).font(.callout.weight(.medium)).lineLimit(1)
                                     }
                                     .contentShape(Rectangle())
@@ -443,21 +452,23 @@ struct FavoritesView: View {
                             LazyVGrid(columns: [GridItem(.adaptive(minimum: 150, maximum: 180), spacing: 14)], spacing: 14) {
                                 ForEach(favSeries) { show in
                                     VStack(alignment: .leading, spacing: 6) {
-                                        CachedImageView(url: show.coverURL, fallbackText: show.name, contentMode: .fill, cornerRadius: 10)
-                                            .aspectRatio(2 / 3, contentMode: .fit)
+                                        CachedImageView(
+                                            url: show.coverURL,
+                                            fallbackText: show.name,
+                                            contentMode: .fill,
+                                            cornerRadius: 10,
+                                            targetSize: CGSize(width: 180, height: 270)
+                                        )
+                                        .aspectRatio(2 / 3, contentMode: .fit)
                                         Text(show.name).font(.callout.weight(.medium)).lineLimit(1)
                                     }
                                     .contentShape(Rectangle())
                                     .onTapGesture {
-                                        state.selectedSeriesCategoryID = nil
-                                        state.searchQuery = ""
-                                        state.selectedSection = .series
+                                        state.browseSeries(show)
                                     }
                                     .contextMenu {
                                         Button {
-                                            state.selectedSeriesCategoryID = nil
-                                            state.searchQuery = ""
-                                            state.selectedSection = .series
+                                            state.browseSeries(show)
                                         } label: {
                                             Label("Browse Series", systemImage: "rectangle.stack.badge.play")
                                         }
@@ -536,7 +547,8 @@ struct DownloadsView: View {
             CachedImageView(
                 url: entry.item.artworkURL,
                 fallbackText: String(entry.item.title.prefix(2)).uppercased(),
-                cornerRadius: 6
+                cornerRadius: 6,
+                targetSize: CGSize(width: 44, height: 38)
             )
             .frame(width: 44, height: 38)
 
@@ -609,16 +621,40 @@ struct DownloadsView: View {
     }
 
     private func recordingRow(_ rec: RecordingEntry) -> some View {
-        HStack(spacing: 12) {
+        let exportState = state.recordingExportManager.state(for: rec.id)
+        let mp4URL = rec.exportedMP4URL
+        let originalURL = rec.localFileURL
+        let isExporting = isExportInProgress(exportState)
+        let hasAnyFile = mp4URL != nil || originalURL != nil
+
+        return HStack(spacing: 12) {
             Image(systemName: "record.circle.fill")
                 .font(.title2)
                 .foregroundStyle(.red)
                 .frame(width: 40)
 
             VStack(alignment: .leading, spacing: 3) {
-                Text(rec.title)
-                    .font(.callout.weight(.medium))
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(rec.title)
+                        .font(.callout.weight(.medium))
+                        .lineLimit(1)
+                    if mp4URL != nil {
+                        Text("MP4")
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.accentColor.opacity(0.22), in: RoundedRectangle(cornerRadius: 4))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    if !hasAnyFile {
+                        Text("File missing")
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.red.opacity(0.2), in: RoundedRectangle(cornerRadius: 4))
+                            .foregroundStyle(.red)
+                    }
+                }
                 HStack(spacing: 8) {
                     Text(rec.channelName)
                         .font(.caption)
@@ -626,37 +662,184 @@ struct DownloadsView: View {
                     Text("· \(formatDuration(rec.durationSeconds))")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
-                    Text("· \(DownloadManager.formatBytes(rec.fileSizeBytes))")
+                    Text("· \(DownloadManager.formatBytes(rec.displayedFileSizeBytes))")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
+                exportStatusView(exportState, note: mp4URL != nil ? rec.exportedMP4Note : nil)
             }
 
             Spacer()
 
-            Button {
-                state.playLocalRecording(rec)
-            } label: {
-                Label("Play", systemImage: "play.fill")
-            }
-            .buttonStyle(.borderedProminent)
+            if let progress = exportProgress(exportState) {
+                ProgressView(value: progress)
+                    .frame(width: 120)
+                Text("\(Int((progress * 100).rounded()))%")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(width: 36, alignment: .trailing)
+                Button("Cancel") {
+                    state.cancelRecordingExport(id: rec.id)
+                }
+                .buttonStyle(.bordered)
+            } else if case .queued = exportState {
+                Text("Queued…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Button("Cancel") {
+                    state.cancelRecordingExport(id: rec.id)
+                }
+                .buttonStyle(.bordered)
+            } else {
+                if mp4URL != nil {
+                    Button {
+                        state.playRecordingMP4(rec)
+                    } label: {
+                        Label("Play MP4", systemImage: "play.rectangle.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
 
-            Button {
-                state.downloadManager.revealInFinder(path: rec.localFilePath)
-            } label: {
-                Image(systemName: "folder")
+                    Button {
+                        state.downloadManager.revealInFinder(path: mp4URL?.path ?? "")
+                    } label: {
+                        Label("Show MP4 in Finder", systemImage: "folder")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(mp4URL == nil)
+
+                    if originalURL != nil {
+                        Button {
+                            state.playLocalRecording(rec)
+                        } label: {
+                            Label("Play TS", systemImage: "play.fill")
+                        }
+                        .buttonStyle(.bordered)
+                        .help("Play original recording")
+                    }
+                } else if originalURL != nil {
+                    Button {
+                        state.playLocalRecording(rec)
+                    } label: {
+                        Label("Play", systemImage: "play.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+
+                    Button {
+                        state.exportRecording(rec)
+                    } label: {
+                        Label("Export as MP4", systemImage: "film")
+                    }
+                    .buttonStyle(.bordered)
+                }
+
+                if let url = originalURL {
+                    Button {
+                        state.downloadManager.revealInFinder(path: url.path)
+                    } label: {
+                        Image(systemName: "folder")
+                    }
+                    .buttonStyle(.bordered)
+                    .help("Reveal original in Finder")
+                }
             }
-            .buttonStyle(.bordered)
-            .help("Reveal in Finder")
 
             Button(role: .destructive) {
-                state.downloadManager.deleteRecording(id: rec.id)
+                state.deleteRecording(id: rec.id)
             } label: {
                 Image(systemName: "trash")
             }
             .buttonStyle(.borderless)
         }
         .padding(.vertical, 4)
+        .contextMenu {
+            if mp4URL != nil {
+                Button {
+                    state.playRecordingMP4(rec)
+                } label: {
+                    Label("Play MP4", systemImage: "play.rectangle.fill")
+                }
+                Button {
+                    if let mp4URL {
+                        state.downloadManager.revealInFinder(path: mp4URL.path)
+                    }
+                } label: {
+                    Label("Show MP4 in Finder", systemImage: "folder")
+                }
+                Button {
+                    state.exportRecording(rec, again: true)
+                } label: {
+                    Label("Export Again", systemImage: "arrow.clockwise")
+                }
+                .disabled(originalURL == nil || isExporting)
+            } else if originalURL != nil {
+                Button {
+                    state.exportRecording(rec)
+                } label: {
+                    Label("Export as MP4", systemImage: "film")
+                }
+                .disabled(isExporting)
+            }
+
+            if originalURL != nil {
+                Button {
+                    state.playLocalRecording(rec)
+                } label: {
+                    Label("Play Recording", systemImage: "play.fill")
+                }
+                Button {
+                    state.downloadManager.revealInFinder(path: rec.localFilePath)
+                } label: {
+                    Label("Reveal Original in Finder", systemImage: "folder")
+                }
+            }
+
+            if isExporting {
+                Button {
+                    state.cancelRecordingExport(id: rec.id)
+                } label: {
+                    Label("Cancel Export", systemImage: "xmark.circle")
+                }
+            }
+
+            Divider()
+
+            Button(role: .destructive) {
+                state.deleteRecording(id: rec.id)
+            } label: {
+                Label("Delete Recording", systemImage: "trash")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func exportStatusView(_ exportState: RecordingExportState?, note: String?) -> some View {
+        if case .failed(let reason) = exportState {
+            Text("MP4 export failed: \(reason)")
+                .font(.caption)
+                .foregroundStyle(.red)
+                .lineLimit(2)
+        } else if note != nil {
+            Text(note ?? "")
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .lineLimit(2)
+        }
+    }
+
+    private func exportProgress(_ state: RecordingExportState?) -> Double? {
+        if case .exporting(let progress) = state {
+            return progress
+        }
+        return nil
+    }
+
+    private func isExportInProgress(_ state: RecordingExportState?) -> Bool {
+        switch state {
+        case .queued, .exporting:
+            return true
+        default:
+            return false
+        }
     }
 
     private func sizeProgressText(_ entry: DownloadEntry) -> String {
@@ -686,7 +869,7 @@ struct RecentsView: View {
                 Text("Recently Watched")
                     .font(.title3.weight(.semibold))
                 Spacer()
-                if !state.history.isEmpty {
+                if state.historyCount > 0 {
                     Button("Clear History", role: .destructive) {
                         state.clearHistory()
                     }
@@ -697,19 +880,20 @@ struct RecentsView: View {
 
             Divider()
 
-            if state.history.isEmpty {
+            if state.historyCount == 0 {
                 EmptyStateView(
                     systemImage: "clock",
                     title: "Nothing Watched Yet",
                     message: "Channels, movies, and episodes you play will appear here with resume progress."
                 )
             } else {
-                List(state.history) { entry in
+                List(state.recentHistory) { entry in
                     HStack(spacing: 12) {
                         CachedImageView(
                             url: entry.item.artworkURL,
                             fallbackText: String(entry.item.title.prefix(2)).uppercased(),
-                            cornerRadius: 6
+                            cornerRadius: 6,
+                            targetSize: CGSize(width: 48, height: 38)
                         )
                         .frame(width: 48, height: 38)
 

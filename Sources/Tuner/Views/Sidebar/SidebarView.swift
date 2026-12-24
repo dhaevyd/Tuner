@@ -20,7 +20,7 @@ struct SidebarView: View {
                     sidebarRow(.favorites, count: state.favoriteIDs.count)
                     sidebarRow(.playlists, count: state.playlists.count)
                     sidebarRow(.downloads, count: state.downloadManager.downloads.count + state.downloadManager.recordings.count)
-                    sidebarRow(.recents, count: state.history.count)
+                    sidebarRow(.recents, count: state.historyCount)
                 }
 
                 if state.selectedSection == .liveTV && !state.liveCategories.isEmpty {
@@ -33,7 +33,7 @@ struct SidebarView: View {
                             state.selectedLiveCategoryID = nil
                         }
                         ForEach(state.sortedLiveCategories) { cat in
-                            let count = state.liveChannels.filter { $0.categoryID == cat.id }.count
+                            let count = state.liveChannelCount(inCategoryID: cat.id)
                             if count > 0 {
                                 categoryButton(
                                     title: cat.name,
@@ -53,13 +53,10 @@ struct SidebarView: View {
                             isSelected: state.selectedMovieCategoryID == nil
                         ) {
                             state.selectedMovieCategoryID = nil
-                            if state.isShowingMoviePlayer && !state.isMiniPlayerPresented && state.playerEngine.currentItem != nil {
-                                state.toggleMiniPlayer()
-                            }
-                            state.isShowingMoviePlayer = false
+                            state.showCatalogGrid()
                         }
                         ForEach(state.sortedMovieCategories) { cat in
-                            let count = state.movies.filter { $0.categoryID == cat.id }.count
+                            let count = state.movieCount(inCategoryID: cat.id)
                             if count > 0 {
                                 categoryButton(
                                     title: cat.name,
@@ -67,10 +64,7 @@ struct SidebarView: View {
                                     isSelected: state.selectedMovieCategoryID == cat.id
                                 ) {
                                     state.selectedMovieCategoryID = cat.id
-                                    if state.isShowingMoviePlayer && !state.isMiniPlayerPresented && state.playerEngine.currentItem != nil {
-                                        state.toggleMiniPlayer()
-                                    }
-                                    state.isShowingMoviePlayer = false
+                                    state.showCatalogGrid()
                                 }
                             }
                         }
@@ -83,13 +77,10 @@ struct SidebarView: View {
                             isSelected: state.selectedSeriesCategoryID == nil
                         ) {
                             state.selectedSeriesCategoryID = nil
-                            if state.isShowingSeriesPlayer && !state.isMiniPlayerPresented && state.playerEngine.currentItem != nil {
-                                state.toggleMiniPlayer()
-                            }
-                            state.isShowingSeriesPlayer = false
+                            state.showCatalogGrid()
                         }
                         ForEach(state.sortedSeriesCategories) { cat in
-                            let count = state.series.filter { $0.categoryID == cat.id }.count
+                            let count = state.seriesCount(inCategoryID: cat.id)
                             if count > 0 {
                                 categoryButton(
                                     title: cat.name,
@@ -97,10 +88,7 @@ struct SidebarView: View {
                                     isSelected: state.selectedSeriesCategoryID == cat.id
                                 ) {
                                     state.selectedSeriesCategoryID = cat.id
-                                    if state.isShowingSeriesPlayer && !state.isMiniPlayerPresented && state.playerEngine.currentItem != nil {
-                                        state.toggleMiniPlayer()
-                                    }
-                                    state.isShowingSeriesPlayer = false
+                                    state.showCatalogGrid()
                                 }
                             }
                         }
