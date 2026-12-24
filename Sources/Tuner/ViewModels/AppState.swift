@@ -2602,7 +2602,8 @@ final class AppState {
                 + "kind=\(isLive ? "live" : "vod") failures=\(failures)"
             )
         } else {
-            let updated = RememberedStreamShape(shape: current.shape, userAgent: current.userAgent, consecutiveFailures: failures)
+            var updated = current
+            updated.consecutiveFailures = failures
             if isLive {
                 memory.live = updated
             } else {
@@ -2662,7 +2663,6 @@ final class AppState {
               let password = KeychainStore.loadPassword(accountID: accountID) else {
             return nil
         }
-        lastConnectionStatusCheck[accountID] = now
         do {
             let info = try await xtreamClient.authenticate(
                 baseURL: baseURL,
@@ -2671,6 +2671,7 @@ final class AppState {
                 userAgent: account.userAgent ?? settings.defaultUserAgent
             )
             if Task.isCancelled { return nil }
+            lastConnectionStatusCheck[accountID] = Date()
             if let idx = accounts.firstIndex(where: { $0.id == accountID }),
                accounts[idx].accountInfo != info {
                 accounts[idx].accountInfo = info
@@ -2682,6 +2683,7 @@ final class AppState {
             return (info.activeConnections, info.maxConnections)
         } catch {
             if !Task.isCancelled {
+                lastConnectionStatusCheck[accountID] = Date()
                 PlaybackLog.shared.log("connection status check failed account=\(accountID.uuidString)")
             }
             return nil

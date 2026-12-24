@@ -342,7 +342,7 @@ final class PlayerEngine {
     @ObservationIgnored private var didReportRememberedFailureForAttempt = false
 
     // Live drop / candidate rotation / initial buffer fill tracking.
-    @ObservationIgnored private var connectionStatusTask: Task<Void, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var connectionStatusTask: Task<Void, Never>?
     @ObservationIgnored private var currentAttemptPlayingStartedAt: Date?
     @ObservationIgnored private var shortLiveDropsThisItem = 0
     @ObservationIgnored private var consecutiveShortDropsOnCurrentCandidate = 0
@@ -977,6 +977,7 @@ final class PlayerEngine {
         reconnectTask?.cancel()
         watchdogTask?.cancel()
         connectionStartTask?.cancel()
+        connectionStatusTask?.cancel()
         networkLossTask?.cancel()
         videoOutputCheckTask?.cancel()
         playingStableTask?.cancel()
@@ -1517,6 +1518,8 @@ final class PlayerEngine {
         diagnosticsTask?.cancel()
         connectionStartTask?.cancel()
         connectionStartTask = nil
+        connectionStatusTask?.cancel()
+        connectionStatusTask = nil
         isAttemptScheduled = false
         avStallTask?.cancel()
         avStallTask = nil
@@ -1943,10 +1946,10 @@ final class PlayerEngine {
         if didPlayCurrentAttempt, !hasCompletedInitialVLCBuffer,
            let startedAt = currentAttemptPlayingStartedAt,
            now.timeIntervalSince(startedAt) <= 6.0 {
-            PlaybackLog.shared.log(
-                "initial buffer fill progress=\(String(format: "%.2f", progress)) status=\(status.logName)"
-            )
             if status != .buffering {
+                PlaybackLog.shared.log(
+                    "initial buffer fill progress=\(String(format: "%.2f", progress)) status=\(status.logName)"
+                )
                 status = .buffering
             }
             return
@@ -2068,7 +2071,11 @@ final class PlayerEngine {
 
     private func handleVLCError(item: PlayableItem) {
         if didPlayCurrentAttempt || isReconnecting {
-            if attemptReconnect(for: item, reason: "Stream interrupted — reconnecting…") { return }
+            let rotated = item.isLive ? noteLiveDropBeforeReconnect(for: item) : false
+            let reason = rotated
+                ? "Stream dropped repeatedly — trying alternate path…"
+                : "Stream interrupted — reconnecting…"
+            if attemptReconnect(for: item, reason: reason) { return }
             failPlayback(message: "VLCKit could not play this stream.", item: item)
             return
         }
@@ -2099,8 +2106,11 @@ final class PlayerEngine {
 
     private func handleVLCStoppedAfterPlayback(item: PlayableItem) {
         if item.isLive {
-            noteLiveDropBeforeReconnect(for: item)
-            if !attemptReconnect(for: item, reason: "Live stream ended — reconnecting…") {
+            let rotated = noteLiveDropBeforeReconnect(for: item)
+            let reason = rotated
+                ? "Stream dropped repeatedly — trying alternate path…"
+                : "Live stream ended — reconnecting…"
+            if !attemptReconnect(for: item, reason: reason) {
                 failPlayback(message: "Live stream ended.", item: item)
             }
             return
@@ -2207,8 +2217,13 @@ final class PlayerEngine {
         statusMessage = nil
         let myAttempt = attemptID
         stopBothEngines()
-        failPlayback(message: "Stream is unstable — stopped after repeated reconnects.", item: item)
-        if item.isLive, isSingleConnectionAccount {
+        let willCheckContention = item.isLive && isSingleConnectionAccount && connectionStatusProvider != nil
+        failPlayback(
+            message: "Stream is unstable — stopped after repeated reconnects.",
+            item: item,
+            skipFailureProbe: willCheckContention
+        )
+        if willCheckContention {
             scheduleConnectionContentionCheck(
                 for: item,
                 myAttempt: myAttempt,
@@ -2219,12 +2234,13 @@ final class PlayerEngine {
         return true
     }
 
-    private func noteLiveDropBeforeReconnect(for item: PlayableItem) {
-        guard item.isLive, didPlayCurrentAttempt, !didNoteLiveDropForAttempt else { return }
+    @discardableResult
+    private func noteLiveDropBeforeReconnect(for item: PlayableItem) -> Bool {
+        guard item.isLive, didPlayCurrentAttempt, !didNoteLiveDropForAttempt else { return false }
         didNoteLiveDropForAttempt = true
-        guard let startedAt = currentAttemptPlayingStartedAt else { return }
+        guard let startedAt = currentAttemptPlayingStartedAt else { return false }
         let played = Date().timeIntervalSince(startedAt)
-        guard played < 25.0 else { return }
+        guard played < 25.0 else { return false }
         shortLiveDropsThisItem += 1
         consecutiveShortDropsOnCurrentCandidate += 1
         PlaybackLog.shared.log(
@@ -2235,8 +2251,9 @@ final class PlayerEngine {
         )
         invalidateUnstableRememberedShapeIfNeeded(for: item)
         if consecutiveShortDropsOnCurrentCandidate >= 2 {
-            rotateCandidateAfterRepeatedShortDrops(for: item)
+            return rotateCandidateAfterRepeatedShortDrops(for: item)
         }
+        return false
     }
 
     private func invalidateUnstableRememberedShapeIfNeeded(for item: PlayableItem) {
@@ -2265,15 +2282,16 @@ final class PlayerEngine {
         )
     }
 
-    private func rotateCandidateAfterRepeatedShortDrops(for item: PlayableItem) {
-        guard !urlCandidates.isEmpty, !uaCandidates.isEmpty else { return }
+    @discardableResult
+    private func rotateCandidateAfterRepeatedShortDrops(for item: PlayableItem) -> Bool {
+        guard !urlCandidates.isEmpty, !uaCandidates.isEmpty else { return false }
         let next = StreamCandidateRotator.nextCandidateIndices(
             urlIndex: urlAttemptIndex,
             urlCount: urlCandidates.count,
             uaIndex: uaAttemptIndex,
             uaCount: uaCandidates.count
         )
-        guard next.urlIndex != urlAttemptIndex || next.uaIndex != uaAttemptIndex else { return }
+        guard next.urlIndex != urlAttemptIndex || next.uaIndex != uaAttemptIndex else { return false }
         urlAttemptIndex = next.urlIndex
         uaAttemptIndex = next.uaIndex
         consecutiveShortDropsOnCurrentCandidate = 0
@@ -2284,7 +2302,7 @@ final class PlayerEngine {
             "rotating candidate after repeated short drops urlIndex=\(urlAttemptIndex) "
             + "ua=\(Self.userAgentLogLabel(nextUA)) url=\(nextLabel)"
         )
-        statusMessage = sanitized("Stream dropped repeatedly — trying alternate path…")
+        return true
     }
 
     private func attemptReconnect(for item: PlayableItem, reason: String) -> Bool {
@@ -2359,23 +2377,35 @@ final class PlayerEngine {
             // Wait briefly so our own freshly closed stream is not counted as another device.
             try? await Task.sleep(nanoseconds: 1_000_000_000)
             guard let self, !Task.isCancelled,
+                  !self.isWaitingForNetwork,
                   self.attemptID == myAttempt,
                   self.currentItem?.id == itemID else { return }
             if !afterCap, !self.isReconnecting { return }
-            guard let status = await provider(accountID) else { return }
+            let connStatus = await provider(accountID)
             guard !Task.isCancelled,
+                  !self.isWaitingForNetwork,
                   self.attemptID == myAttempt,
                   self.currentItem?.id == itemID else { return }
             if !afterCap, !self.isReconnecting { return }
-            guard status.maxConnections > 0,
-                  status.activeConnections >= status.maxConnections else { return }
-            let message = "Connection limit reached (\(status.activeConnections)/\(status.maxConnections) active) — another device may be using this account."
+            self.connectionStatusTask = nil
+            guard let connStatus,
+                  connStatus.maxConnections > 0,
+                  connStatus.activeConnections >= connStatus.maxConnections else {
+                if afterCap, case .failed = self.status {
+                    let primaryURL = self.urlCandidates.first ?? item.streamURL
+                    self.runFailureProbe(for: item, url: primaryURL, userAgent: self.uaCandidates.first ?? nil)
+                }
+                return
+            }
+            let message = "Connection limit reached (\(connStatus.activeConnections)/\(connStatus.maxConnections) active) — another device may be using this account."
             PlaybackLog.shared.log(
-                "connection contention detected active=\(status.activeConnections) "
-                + "max=\(status.maxConnections) account=\(accountID.uuidString)"
+                "connection contention detected active=\(connStatus.activeConnections) "
+                + "max=\(connStatus.maxConnections) account=\(accountID.uuidString)"
             )
             let safeMessage = self.sanitized(message)
             if afterCap {
+                self.probeTask?.cancel()
+                self.lastErrorDetail = nil
                 if case .failed = self.status {
                     self.status = .failed(safeMessage)
                 } else {
@@ -2384,7 +2414,9 @@ final class PlayerEngine {
                 return
             }
             self.statusMessage = safeMessage
-            let shouldStopFighting = self.reconnectAttempt >= 2 || priorReconnects >= 2
+            let shouldStopFighting = self.shortLiveDropsThisItem >= 2
+                || self.reconnectAttempt >= 2
+                || priorReconnects >= 2
             if shouldStopFighting {
                 self.reconnectTask?.cancel()
                 self.reconnectTask = nil
@@ -2466,8 +2498,11 @@ final class PlayerEngine {
                       self.currentAVPlayerItem === playerItem,
                       let finished = self.currentItem else { return }
                 if finished.isLive {
-                    self.noteLiveDropBeforeReconnect(for: finished)
-                    if !self.attemptReconnect(for: finished, reason: "Live stream ended — reconnecting…") {
+                    let rotated = self.noteLiveDropBeforeReconnect(for: finished)
+                    let reason = rotated
+                        ? "Stream dropped repeatedly — trying alternate path…"
+                        : "Live stream ended — reconnecting…"
+                    if !self.attemptReconnect(for: finished, reason: reason) {
                         self.failPlayback(message: "Live stream ended unexpectedly.", item: finished)
                     }
                 } else {
@@ -2545,10 +2580,10 @@ final class PlayerEngine {
         }
         let detail = error.map { PlaybackLogSanitizer.errorSummary(domain: $0.domain, code: $0.code) }
         if didPlayCurrentAttempt {
-            if item.isLive {
-                noteLiveDropBeforeReconnect(for: item)
-            }
-            let reason = item.isLive ? "Live stream interrupted — reconnecting…" : "Connection dropped — resuming…"
+            let rotated = item.isLive ? noteLiveDropBeforeReconnect(for: item) : false
+            let reason = rotated
+                ? "Stream dropped repeatedly — trying alternate path…"
+                : (item.isLive ? "Live stream interrupted — reconnecting…" : "Connection dropped — resuming…")
             if !attemptReconnect(for: item, reason: reason) {
                 failPlayback(message: "Playback stopped unexpectedly.", item: item, detail: detail)
             }
@@ -2634,10 +2669,10 @@ final class PlayerEngine {
                     enterWaitingForNetwork()
                     return
                 }
-                if item.isLive {
-                    noteLiveDropBeforeReconnect(for: item)
-                }
-                let reason = item.isLive ? "Stream interrupted — reconnecting…" : "Connection dropped — resuming…"
+                let rotated = item.isLive ? noteLiveDropBeforeReconnect(for: item) : false
+                let reason = rotated
+                    ? "Stream dropped repeatedly — trying alternate path…"
+                    : (item.isLive ? "Stream interrupted — reconnecting…" : "Connection dropped — resuming…")
                 if attemptReconnect(for: item, reason: reason) { return }
                 failPlayback(message: "Playback stopped unexpectedly.", item: item, detail: safeDetail)
                 return
@@ -3589,6 +3624,8 @@ final class PlayerEngine {
         watchdogTask?.cancel()
         connectionStartTask?.cancel()
         connectionStartTask = nil
+        connectionStatusTask?.cancel()
+        connectionStatusTask = nil
         isAttemptScheduled = false
         avStallTask?.cancel()
         isAdvancingFallback = false
