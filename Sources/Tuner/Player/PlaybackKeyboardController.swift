@@ -101,6 +101,13 @@ final class PlaybackKeyboardController {
     }
 
     private func isInteractiveControl(_ responder: NSResponder) -> Bool {
+        // Fast path for the normal playback case: the video slot and window never need the
+        // expensive superview/accessibility walk.
+        if responder is NSWindow { return false }
+        if responder is VideoSlotNSView { return false }
+        if let activeSlot = appState?.playerEngine.activeVideoSlot, responder === activeSlot {
+            return false
+        }
         let blockedTypes: [AnyClass] = [
             NSTableView.self,
             NSOutlineView.self,

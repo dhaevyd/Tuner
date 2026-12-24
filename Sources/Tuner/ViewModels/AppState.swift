@@ -69,6 +69,14 @@ enum CatalogSectionLoadState: Equatable {
     case empty
 }
 
+private final class WeakMainWindow {
+    weak var window: NSWindow?
+
+    init(_ window: NSWindow) {
+        self.window = window
+    }
+}
+
 @Observable
 @MainActor
 final class AppState {
@@ -249,6 +257,7 @@ final class AppState {
     @ObservationIgnored private var playingSeriesDetailsTask: Task<Void, Never>?
     @ObservationIgnored private var keyboardController: PlaybackKeyboardController?
     @ObservationIgnored private weak var mainWindowReference: NSWindow?
+    @ObservationIgnored private var mainWindows: [WeakMainWindow] = []
     @ObservationIgnored private var previousLiveChannelID: String?
     @ObservationIgnored private var streamShapeMemory: [UUID: AccountStreamShapeMemory] = [:]
     @ObservationIgnored private var catalogCachedSavedAt: [UUID: Date] = [:]
@@ -393,6 +402,9 @@ final class AppState {
         }
         playerEngine.onRememberedShapeFailed = { [weak self] accountID, isLive, shape in
             self?.recordRememberedShapeFailure(accountID: accountID, isLive: isLive, shape: shape)
+        }
+        recordingExportManager.deleteOriginalPreference = { [weak self] in
+            self?.settings.deleteOriginalTSAfterMP4Conversion ?? false
         }
         updateLogSecrets()
 
@@ -1046,6 +1058,7 @@ final class AppState {
         try KeychainStore.savePassword(password, accountID: account.id)
         accounts.append(account)
         store.saveAccounts(accounts)
+        updateLogSecrets()
 
         selectAccount(account.id, autoSync: true)
         selectedSection = .liveTV
@@ -1059,8 +1072,8 @@ final class AppState {
         accounts[idx] = updated
         store.saveAccounts(accounts)
         clearRememberedShape(for: updated.id, reason: "account edited")
+        updateLogSecrets()
         if activeAccountID == updated.id {
-            updateLogSecrets()
             clearDetailCaches()
             Task { await syncActiveAccount(includeEPG: true) }
         }
@@ -1073,6 +1086,7 @@ final class AppState {
         accounts.removeAll { $0.id == account.id }
         store.saveAccounts(accounts)
         clearRememberedShape(for: account.id, reason: "account deleted")
+        updateLogSecrets()
 
         if activeAccountID == account.id {
             invalidateAccountWork()
@@ -1088,7 +1102,6 @@ final class AppState {
             if let nextID = activeAccountID {
                 startCatalogLoad(for: nextID, forceSync: false)
             }
-            updateLogSecrets()
         }
     }
 
@@ -1690,7 +1703,40 @@ final class AppState {
         series: VODSeries? = nil,
         details: VODSeriesDetails? = nil
     ) {
-        startPlayback(item: item, resume: resume, series: series, details: details)
+        let resolved = resolveRecordingItemIfNeeded(item)
+        startPlayback(item: resolved, resume: resume, series: series, details: details)
+    }
+
+    /// Recording history entries keep the canonical "rec-<uuid>" ID across TS/MP4 playback.
+    private func resolveRecordingItemIfNeeded(_ item: PlayableItem) -> PlayableItem {
+        guard item.id.hasPrefix("rec-") else { return item }
+        var uuidPart = String(item.id.dropFirst(4))
+        if uuidPart.hasSuffix("-mp4") {
+            uuidPart = String(uuidPart.dropLast(4))
+        }
+        guard let recordingID = UUID(uuidString: uuidPart),
+              let recording = downloadManager.recording(withID: recordingID) else {
+            return item
+        }
+        let prefersMP4 = item.streamURL.pathExtension.lowercased() == "mp4"
+        let url: URL?
+        if prefersMP4 {
+            url = recording.exportedMP4URL ?? recording.localFileURL
+        } else {
+            url = recording.localFileURL ?? recording.exportedMP4URL
+        }
+        guard let url else { return item }
+        let isMP4 = url.pathExtension.lowercased() == "mp4"
+        return PlayableItem(
+            id: "rec-\(recordingID.uuidString)",
+            accountID: item.accountID,
+            title: recording.title,
+            subtitle: "Recorded\(isMP4 ? " (MP4)" : "") · \(recording.channelName)",
+            streamURL: url,
+            artworkURL: item.artworkURL,
+            kind: .movie,
+            containerExtension: url.pathExtension
+        )
     }
 
     /// Internal start path shared by every entry point that starts a new item.
@@ -1960,7 +2006,7 @@ final class AppState {
     private func playRecordingFile(_ recording: RecordingEntry, url: URL) {
         let isMP4 = url.pathExtension.lowercased() == "mp4"
         let item = PlayableItem(
-            id: "rec-\(recording.id.uuidString)\(isMP4 ? "-mp4" : "")",
+            id: "rec-\(recording.id.uuidString)",
             accountID: activeAccountID ?? UUID(),
             title: recording.title,
             subtitle: "Recorded\(isMP4 ? " (MP4)" : "") · \(recording.channelName)",
@@ -2450,18 +2496,51 @@ final class AppState {
     }
 
     func registerMainWindow(_ window: NSWindow?) {
-        mainWindowReference = window
-        playerEngine.mainWindow = window
+        pruneMainWindows()
+        if let window {
+            if !mainWindows.contains(where: { $0.window === window }) {
+                mainWindows.append(WeakMainWindow(window))
+            }
+        } else {
+            mainWindows.removeAll { entry in
+                guard let candidate = entry.window else { return true }
+                return !candidate.isVisible && !candidate.isMiniaturized
+            }
+        }
+        let preferred = preferredMainWindow()
+        mainWindowReference = preferred
+        playerEngine.mainWindow = preferred
     }
 
-    /// The one main app window captured from the main WindowGroup content. Never guesses from
+    private func pruneMainWindows() {
+        mainWindows.removeAll { $0.window == nil }
+    }
+
+    private func preferredMainWindow() -> NSWindow? {
+        let windows = mainWindows.compactMap(\.window)
+        if let key = NSApp.keyWindow, windows.contains(where: { $0 === key }) {
+            return key
+        }
+        if let main = NSApp.mainWindow, windows.contains(where: { $0 === main }) {
+            return main
+        }
+        if let visible = windows.last(where: { $0.isVisible }) {
+            return visible
+        }
+        return windows.last
+    }
+
+    /// The main app window captured from the main WindowGroup content. Never guesses from
     /// "first window that can become main" (which could be Settings or Keyboard Shortcuts).
     func mainAppWindow() -> NSWindow? {
-        mainWindowReference
+        pruneMainWindows()
+        return preferredMainWindow() ?? mainWindowReference
     }
 
     /// The three windows where playback shortcuts are allowed.
     func isPlaybackWindow(_ window: NSWindow) -> Bool {
+        pruneMainWindows()
+        if mainWindows.contains(where: { $0.window === window }) { return true }
         if let main = mainWindowReference, window === main { return true }
         if let mini = miniPlayerController.panelForKeyboardEvents, window === mini { return true }
         if let fullscreen = fullscreenController.windowForKeyboardEvents, window === fullscreen { return true }
@@ -2533,11 +2612,39 @@ final class AppState {
         )
     }
 
+    private func clearRememberedUserAgents(reason: String) {
+        var didChange = false
+        for accountID in Array(streamShapeMemory.keys) {
+            guard var memory = streamShapeMemory[accountID] else { continue }
+            var accountChanged = false
+            if var live = memory.live, live.userAgent != nil {
+                live.userAgent = nil
+                memory.live = live
+                accountChanged = true
+            }
+            if var vod = memory.vod, vod.userAgent != nil {
+                vod.userAgent = nil
+                memory.vod = vod
+                accountChanged = true
+            }
+            if accountChanged {
+                streamShapeMemory[accountID] = memory
+                didChange = true
+            }
+        }
+        if didChange {
+            store.saveStreamShapes(streamShapeMemory)
+            PlaybackLog.shared.log("remembered stream shape user agent cleared reason=\(reason)")
+        }
+    }
+
     private func updateLogSecrets() {
         var secrets: [String] = []
-        if let account = activeAccount {
-            secrets.append(account.username)
-            if let password = KeychainStore.loadPassword(accountID: account.id) {
+        for account in accounts {
+            if let username = account.username.nilIfBlank {
+                secrets.append(username)
+            }
+            if let password = KeychainStore.loadPassword(accountID: account.id), !password.isEmpty {
                 secrets.append(password)
             }
         }
@@ -2640,7 +2747,11 @@ final class AppState {
     }
 
     func updateSettings(_ mutate: (inout AppSettings) -> Void) {
+        let previousDefaultUserAgent = settings.defaultUserAgent
         mutate(&settings)
+        if settings.defaultUserAgent != previousDefaultUserAgent {
+            clearRememberedUserAgents(reason: "default user agent changed")
+        }
         playerEngine.preferredBackend = settings.playbackBackend
         playerEngine.bufferProfile = settings.bufferProfile
         playerEngine.preferredLanguage = settings.preferredLanguage
@@ -2659,6 +2770,13 @@ final class AppState {
 
     func flushPendingPersistence() {
         store.flushPendingWrites()
+    }
+
+    func prepareForTermination() {
+        recordingExportManager.cancelAllForTermination()
+        playerEngine.flushProgress()
+        flushPendingSettingsSave()
+        flushPendingPersistence()
     }
 
     // MARK: - Private

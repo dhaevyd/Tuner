@@ -241,6 +241,7 @@ final class PlayerEngine {
     @ObservationIgnored private nonisolated(unsafe) var watchdogTask: Task<Void, Never>?
     @ObservationIgnored private nonisolated(unsafe) var startupBudgetTask: Task<Void, Never>?
     @ObservationIgnored private var startupBudgetDeadline: Date?
+    @ObservationIgnored private var startupBudgetStartedAt: Date?
     @ObservationIgnored private nonisolated(unsafe) var avStallTask: Task<Void, Never>?
     @ObservationIgnored private var startupBudgetItemID: String?
     @ObservationIgnored private var currentVLCMedia: VLCMedia?
@@ -296,7 +297,13 @@ final class PlayerEngine {
     @ObservationIgnored private var vlcStallBaselineBytes: UInt64?
 
     // Video surface ownership / parking / output verification
-    @ObservationIgnored weak var mainWindow: NSWindow?
+    @ObservationIgnored weak var mainWindow: NSWindow? {
+        didSet {
+            if mainWindow != nil {
+                reattachActiveVideoView(reason: "main window available")
+            }
+        }
+    }
     @ObservationIgnored private let parkingView = ParkingVideoHostView()
     @ObservationIgnored private var fallbackParkingWindow: NSWindow?
     @ObservationIgnored private var registeredSlots: [PlayerSurface: WeakVideoSlot] = [:]
@@ -379,6 +386,10 @@ final class PlayerEngine {
 
     private var activeVideoView: NSView {
         activeBackend == .vlc ? vlcVideoView : avPlayerView
+    }
+
+    var activeVideoSlot: VideoSlotNSView? {
+        activeVideoView.superview as? VideoSlotNSView
     }
 
     private var inactiveVideoView: NSView {
@@ -517,6 +528,9 @@ final class PlayerEngine {
     }
 
     private func addParkingView(to content: NSView) {
+        if let fallback = fallbackParkingWindow, content.window !== fallback {
+            fallback.orderOut(nil)
+        }
         guard parkingView.superview !== content else { return }
         parkingView.removeFromSuperview()
         parkingView.translatesAutoresizingMaskIntoConstraints = true
@@ -540,7 +554,8 @@ final class PlayerEngine {
             window.ignoresMouseEvents = true
             window.isMovable = false
             window.level = .normal
-            window.collectionBehavior = [.canJoinAllSpaces, .stationary]
+            window.isExcludedFromWindowsMenu = true
+            window.collectionBehavior = [.canJoinAllSpaces, .stationary, .transient, .ignoresCycle]
             fallbackParkingWindow = window
         }
         if let content = fallbackParkingWindow?.contentView {
@@ -588,7 +603,8 @@ final class PlayerEngine {
             host.addSubview(activeView)
             logVideoViewMove(from: oldSuperview, oldWindow: oldWindow, to: host, reason: reason)
             if let slot = host as? VideoSlotNSView,
-               let window = slot.window, window.isKeyWindow {
+               let window = slot.window, window.isKeyWindow,
+               !shouldAvoidFocusSteal(in: window) {
                 window.makeFirstResponder(slot)
             }
         }
@@ -615,11 +631,32 @@ final class PlayerEngine {
         }
     }
 
+    /// True when focus is in a text input or a sheet/overlay, so focusing the video slot must not steal it.
+    private func shouldAvoidFocusSteal(in window: NSWindow) -> Bool {
+        if window.isSheet || window.attachedSheet != nil || NSApp.modalWindow != nil {
+            return true
+        }
+        if let responder = window.firstResponder {
+            if responder is NSTextView || responder is NSTextField || responder is NSSearchField {
+                return true
+            }
+        }
+        for candidate in NSApp.windows where candidate.isVisible && candidate !== window {
+            if candidate.isSheet { return true }
+            let className = String(describing: type(of: candidate)).lowercased()
+            if className.contains("popover") || className.contains("menu") || className.contains("alert") {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Moves first responder to the visible video slot so playback keys work after clicking a list row.
     func focusActiveVideoSlot() {
         guard let slot = activeVideoView.superview as? VideoSlotNSView,
               let window = slot.window,
-              window.isVisible, window.isKeyWindow else { return }
+              window.isVisible, window.isKeyWindow,
+              !shouldAvoidFocusSteal(in: window) else { return }
         if window.firstResponder !== slot {
             window.makeFirstResponder(slot)
         }
@@ -1011,6 +1048,7 @@ final class PlayerEngine {
         uaAttemptIndex = 0
         currentResumeSeconds = (seconds ?? 0) > 5 ? seconds : nil
         reconnectAttempt = 0
+        didReportRememberedFailureForAttempt = false
         isWaitingForNetwork = false
         isReconnecting = false
         statusMessage = nil
@@ -1046,6 +1084,7 @@ final class PlayerEngine {
             currentResumeSeconds = nil
         }
         reconnectAttempt = 0
+        didReportRememberedFailureForAttempt = false
         isWaitingForNetwork = false
         isReconnecting = false
         statusMessage = nil
@@ -1176,6 +1215,7 @@ final class PlayerEngine {
         urlAttemptIndex = 0
         uaAttemptIndex = 0
         reconnectAttempt = 0
+        didReportRememberedFailureForAttempt = false
         currentResumeSeconds = nil
         currentTime = 0
         lastErrorDetail = nil
@@ -1464,7 +1504,6 @@ final class PlayerEngine {
         videoTransferGeneration += 1
         videoOutputRecoveryPhase = 0
         didRememberShapeForAttempt = false
-        didReportRememberedFailureForAttempt = false
 
         player.pause()
         player.replaceCurrentItem(with: nil)
@@ -1619,7 +1658,9 @@ final class PlayerEngine {
     private func startStartupBudget(for item: PlayableItem) {
         startupBudgetTask?.cancel()
         startupBudgetItemID = item.id
-        startupBudgetDeadline = Date().addingTimeInterval(60)
+        let started = Date()
+        startupBudgetStartedAt = started
+        startupBudgetDeadline = started.addingTimeInterval(60)
         startupBudgetTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
@@ -1641,10 +1682,27 @@ final class PlayerEngine {
         }
     }
 
-    /// Quick refusals are not charged the one-connection spacing wait against the 60s budget.
+    /// Quick refusals are not charged the one-connection spacing wait against the 60s budget,
+    /// but cumulative extensions are capped at +30s (hard 90s ceiling from user-initiated start).
     private func extendStartupBudget(by seconds: TimeInterval) {
-        guard startupBudgetItemID != nil, let deadline = startupBudgetDeadline else { return }
-        startupBudgetDeadline = deadline.addingTimeInterval(seconds)
+        guard startupBudgetItemID != nil,
+              let deadline = startupBudgetDeadline,
+              let startedAt = startupBudgetStartedAt else { return }
+        let hardCeiling = startedAt.addingTimeInterval(90)
+        let extended = min(deadline.addingTimeInterval(seconds), hardCeiling)
+        if extended > deadline {
+            startupBudgetDeadline = extended
+        }
+    }
+
+    private func extendStartupBudgetForQuickRefusalIfNeeded() {
+        let elapsed = Date().timeIntervalSince(lastAttemptLaunchDate ?? Date())
+        if elapsed <= 2.0 {
+            PlaybackLog.shared.log(
+                "quick refusal after \(String(format: "%.1f", elapsed))s — budget extended by spacing"
+            )
+            extendStartupBudget(by: minimumConnectionSpacing)
+        }
     }
 
     private func failStartupBudget(item: PlayableItem) {
@@ -1669,6 +1727,7 @@ final class PlayerEngine {
         startupBudgetTask = nil
         startupBudgetItemID = nil
         startupBudgetDeadline = nil
+        startupBudgetStartedAt = nil
     }
 
     /// Fails over to the next URL/User-Agent if a stream never starts (some panels hang instead of erroring).
@@ -1929,13 +1988,7 @@ final class PlayerEngine {
             failPlayback(message: "VLCKit could not play this stream.", item: item)
             return
         }
-        let elapsed = Date().timeIntervalSince(lastAttemptLaunchDate ?? Date())
-        if elapsed <= 2.0 {
-            PlaybackLog.shared.log(
-                "quick refusal after \(String(format: "%.1f", elapsed))s — budget extended by spacing"
-            )
-            extendStartupBudget(by: minimumConnectionSpacing)
-        }
+        extendStartupBudgetForQuickRefusalIfNeeded()
         handleAttemptFailure(message: "VLCKit could not play this stream.", allowFallback: true)
     }
 
@@ -1953,6 +2006,7 @@ final class PlayerEngine {
         }
         switch status {
         case .loading, .buffering:
+            extendStartupBudgetForQuickRefusalIfNeeded()
             handleAttemptFailure(message: "Stream closed before playback started.", allowFallback: true)
         default:
             break
@@ -2495,14 +2549,26 @@ final class PlayerEngine {
         return false
     }
 
+    private func isRememberedShapeEligible(_ item: PlayableItem) -> Bool {
+        item.kind != .catchup && !item.streamURL.isFileURL
+    }
+
     private func applyRememberedShapeIfAvailable(for item: PlayableItem) {
+        guard isRememberedShapeEligible(item) else {
+            rememberedShape = nil
+            return
+        }
         guard let remembered = rememberedShapeProvider?(item.accountID, item.isLive) else {
             rememberedShape = nil
             return
         }
         rememberedShape = remembered
         urlCandidates = StreamShapeClassifier.orderedCandidates(urlCandidates, preferredShape: remembered.shape)
-        uaCandidates = StreamShapeClassifier.orderedUserAgents(uaCandidates, preferred: remembered.userAgent)
+        uaCandidates = StreamShapeClassifier.orderedUserAgents(
+            uaCandidates,
+            preferred: remembered.userAgent,
+            explicitCustomUserAgent: item.userAgent
+        )
         PlaybackLog.shared.log(
             "using remembered stream shape \(remembered.shape.label) "
             + "ua=\(Self.userAgentLogLabel(remembered.userAgent)) kind=\(item.isLive ? "live" : "vod") "
@@ -2517,13 +2583,15 @@ final class PlayerEngine {
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             guard let self, !Task.isCancelled, self.attemptID == myAttempt,
                   self.status == .playing, self.didPlayCurrentAttempt,
+                  (self.hasSeenFirstPictureThisAttempt || self.hasObservedVLCTimeAdvance),
                   let item = self.currentItem else { return }
             self.recordCurrentAttemptShapeIfNeeded(for: item)
         }
     }
 
     private func recordCurrentAttemptShapeIfNeeded(for item: PlayableItem? = nil) {
-        guard !didRememberShapeForAttempt, let item = item ?? currentItem else { return }
+        guard !didRememberShapeForAttempt, let item = item ?? currentItem,
+              isRememberedShapeEligible(item) else { return }
         let url = activeAttemptURL ?? item.streamURL
         guard let shape = StreamShapeClassifier.classify(url) else { return }
         didRememberShapeForAttempt = true
@@ -2537,6 +2605,7 @@ final class PlayerEngine {
     private func noteRememberedShapeFailureIfNeeded() {
         guard !didReportRememberedFailureForAttempt,
               let item = currentItem,
+              isRememberedShapeEligible(item),
               let remembered = rememberedShape,
               !didPlayCurrentAttempt,
               let url = activeAttemptURL,
@@ -2776,6 +2845,10 @@ final class PlayerEngine {
                     if self.status != .paused && self.status != .ended {
                         self.status = .buffering
                     }
+                    if self.didPlayCurrentAttempt, !self.avStallDetected, !self.isWaitingForNetwork,
+                       let item = self.currentItem {
+                        self.handleAVStall(item: item)
+                    }
                 @unknown default:
                     break
                 }
@@ -2842,7 +2915,6 @@ final class PlayerEngine {
             updateVLCByteActivity(readBytes: stats.readBytes, demuxReadBytes: stats.demuxReadBytes, now: now)
             if stats.displayedPictures > 0 {
                 hasSeenFirstPictureThisAttempt = true
-                if status == .playing { recordCurrentAttemptShapeIfNeeded() }
             }
         }
         let timeMs = self.vlcPlayer.time.value?.doubleValue
@@ -2900,7 +2972,6 @@ final class PlayerEngine {
         var snap = StreamDiagnostics(uri: self.activeURLLabel)
         if avPlayerView.playerLayer.isReadyForDisplay {
             hasSeenFirstPictureThisAttempt = true
-            if status == .playing { recordCurrentAttemptShapeIfNeeded() }
         }
         let bytes = avTransferredBytes()
         let loaded = avLoadedSeconds()
@@ -2942,6 +3013,11 @@ final class PlayerEngine {
         guard status == .playing || (status == .buffering && vlcStallActive) else { return }
         // Only treat playback as stalled when VLC is actually in its playing state.
         guard vlcPlayer.state == .playing, vlcPlayer.isPlaying, vlcPlayer.rate > 0 else {
+            if vlcStallActive, status == .buffering,
+               vlcPlayer.state != .paused, vlcPlayer.state != .stopped, vlcPlayer.state != .error {
+                handleVLCStallTimers(item: item, now: now)
+                return
+            }
             lastVLCAdvanceDate = now
             return
         }
@@ -2977,7 +3053,6 @@ final class PlayerEngine {
         var advanced = false
         if let displayedPictures, displayedPictures > 0 {
             hasSeenFirstPictureThisAttempt = true
-            recordCurrentAttemptShapeIfNeeded()
         }
         if let previous = lastVLCDisplayedPictures,
            let displayedPictures,

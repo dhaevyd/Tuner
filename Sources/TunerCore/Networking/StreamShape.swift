@@ -69,8 +69,15 @@ public enum StreamShapeClassifier {
     }
 
     /// Stable reorder of User-Agent candidates so the remembered one (including nil/default)
-    /// comes first.
-    public static func orderedUserAgents(_ candidates: [String?], preferred: String?) -> [String?] {
+    /// comes first. An explicit custom User-Agent always keeps its priority.
+    public static func orderedUserAgents(
+        _ candidates: [String?],
+        preferred: String?,
+        explicitCustomUserAgent: String? = nil
+    ) -> [String?] {
+        if let custom = explicitCustomUserAgent?.nilIfBlank, custom != "Tuner/1.0 (macOS)" {
+            return candidates
+        }
         guard let index = candidates.firstIndex(where: { $0 == preferred }) else { return candidates }
         var reordered = candidates
         let chosen = reordered.remove(at: index)

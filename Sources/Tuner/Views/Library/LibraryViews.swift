@@ -624,7 +624,8 @@ struct DownloadsView: View {
         let exportState = state.recordingExportManager.state(for: rec.id)
         let mp4URL = rec.exportedMP4URL
         let originalURL = rec.localFileURL
-        let isExporting = exportProgress(exportState) != nil
+        let isExporting = isExportInProgress(exportState)
+        let hasAnyFile = mp4URL != nil || originalURL != nil
 
         return HStack(spacing: 12) {
             Image(systemName: "record.circle.fill")
@@ -645,6 +646,14 @@ struct DownloadsView: View {
                             .background(Color.accentColor.opacity(0.22), in: RoundedRectangle(cornerRadius: 4))
                             .foregroundStyle(Color.accentColor)
                     }
+                    if !hasAnyFile {
+                        Text("File missing")
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.red.opacity(0.2), in: RoundedRectangle(cornerRadius: 4))
+                            .foregroundStyle(.red)
+                    }
                 }
                 HStack(spacing: 8) {
                     Text(rec.channelName)
@@ -653,7 +662,7 @@ struct DownloadsView: View {
                     Text("· \(formatDuration(rec.durationSeconds))")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
-                    Text("· \(DownloadManager.formatBytes(rec.fileSizeBytes))")
+                    Text("· \(DownloadManager.formatBytes(rec.displayedFileSizeBytes))")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
@@ -784,7 +793,7 @@ struct DownloadsView: View {
                 }
             }
 
-            if exportState != nil {
+            if isExporting {
                 Button {
                     state.cancelRecordingExport(id: rec.id)
                 } label: {
@@ -822,6 +831,15 @@ struct DownloadsView: View {
             return progress
         }
         return nil
+    }
+
+    private func isExportInProgress(_ state: RecordingExportState?) -> Bool {
+        switch state {
+        case .queued, .exporting:
+            return true
+        default:
+            return false
+        }
     }
 
     private func sizeProgressText(_ entry: DownloadEntry) -> String {

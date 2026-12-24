@@ -207,7 +207,7 @@ public enum PlaybackKeyboard {
         .init(group: "Seeking (Movies & Episodes)", action: "Seek −30s / +30s", keys: "J / L"),
         .init(group: "Seeking (Movies & Episodes)", action: "Jump to 0%–90%", keys: "0–9"),
         .init(group: "Seeking (Movies & Episodes)", action: "Jump to Start", keys: "Home"),
-        .init(group: "Seeking (Movies & Episodes)", action: "Playback Speed Up / Down", keys: "] / [ (or > / <)"),
+        .init(group: "Seeking (Movies & Episodes)", action: "Playback Speed Up / Down", keys: "] / [ (or > / <, . / ,)"),
         .init(group: "Seeking (Movies & Episodes)", action: "Reset Playback Speed (1×)", keys: "\\"),
 
         .init(group: "Audio & Video", action: "Volume +5% / −5%", keys: "= / + / −, ⇧↑ / ⇧↓"),

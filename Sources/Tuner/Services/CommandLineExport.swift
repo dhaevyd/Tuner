@@ -10,14 +10,28 @@ enum CommandLineExport {
         let inputURL = URL(fileURLWithPath: arguments[0])
         let outputURL = URL(fileURLWithPath: arguments[1])
 
+        // Do not append standalone CLI runs to the GUI app's playback.log.
+        PlaybackLog.shared.setLoggingEnabled(false)
+
+        var sources: [DispatchSourceSignal] = []
+        let signalQueue = DispatchQueue(label: "com.tuner.export-signals")
+        for (signalNumber, signalName) in [(SIGINT, "SIGINT"), (SIGTERM, "SIGTERM")] {
+            signal(signalNumber, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: signalNumber, queue: signalQueue)
+            source.setEventHandler {
+                MP4Exporter.cleanupActiveStagingFiles()
+                writeStandardOutput("EXPORT FAILED cancelled by \(signalName)\n")
+                exit(128 + signalNumber)
+            }
+            source.resume()
+            sources.append(source)
+        }
+
         var finished = false
         var exitStatus: Int32 = 1
         var lastPercent = -1
 
         Task { @MainActor in
-            PlaybackLog.shared.log(
-                "mp4 export started file=\(inputURL.lastPathComponent) output=\(outputURL.lastPathComponent)"
-            )
             do {
                 let result = try await MP4Exporter.export(
                     sourceURL: inputURL,
@@ -38,40 +52,28 @@ enum CommandLineExport {
                 if let note = result.audioNote {
                     writeStandardOutput("NOTE \(note)\n")
                 }
-                PlaybackLog.shared.log(
-                    "mp4 export finished file=\(inputURL.lastPathComponent) output=\(outputURL.lastPathComponent) "
-                    + "video=\(result.hasVideo) audio=\(result.hasAudio) "
-                    + "duration=\(String(format: "%.2f", result.duration)) note=\(result.audioNote != nil)"
-                )
                 exitStatus = 0
             } catch is CancellationError {
-                PlaybackLog.shared.log("mp4 export cancelled file=\(inputURL.lastPathComponent)")
                 writeStandardOutput("EXPORT FAILED cancelled\n")
             } catch {
                 let reason = MP4Exporter.shortReason(for: error).replacingOccurrences(of: "\n", with: " ")
-                PlaybackLog.shared.log("mp4 export failed file=\(inputURL.lastPathComponent) reason=\(reason)")
                 writeStandardOutput("EXPORT FAILED \(reason)\n")
             }
             finished = true
         }
 
-        let deadline = Date().addingTimeInterval(90)
-        while !finished && Date() < deadline {
+        while !finished {
             RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.05))
-        }
-        if !finished {
-            writeStandardOutput("EXPORT FAILED timed out\n")
-            return 1
         }
         PlaybackLog.shared.flush()
         return exitStatus
     }
 
-    private static func writeStandardOutput(_ string: String) {
+    nonisolated private static func writeStandardOutput(_ string: String) {
         FileHandle.standardOutput.write(Data(string.utf8))
     }
 
-    private static func writeStandardError(_ string: String) {
+    nonisolated private static func writeStandardError(_ string: String) {
         FileHandle.standardError.write(Data(string.utf8))
     }
 }

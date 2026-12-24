@@ -14,9 +14,7 @@ struct TunerApp: App {
                     NSApp.appearance = NSAppearance(named: .darkAqua)
                 }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
-                    appState.playerEngine.flushProgress()
-                    appState.flushPendingSettingsSave()
-                    appState.flushPendingPersistence()
+                    appState.prepareForTermination()
                 }
         }
         .windowStyle(.titleBar)

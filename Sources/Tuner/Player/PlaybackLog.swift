@@ -10,6 +10,7 @@ final class PlaybackLog {
 
     private let maxEntries = 500
     private let maxFileSize = 1_000_000
+    private var loggingEnabled = true
     private var entries: [String] = []
     /// Current account credentials for masking only; never written anywhere.
     private var maskedSecrets: [String] = []
@@ -36,7 +37,13 @@ final class PlaybackLog {
         maskedSecrets = secrets.filter { !$0.isEmpty }
     }
 
+    /// Allows standalone CLI runs to skip writing into the GUI app's playback.log.
+    func setLoggingEnabled(_ enabled: Bool) {
+        loggingEnabled = enabled
+    }
+
     func log(_ event: String) {
+        guard loggingEnabled else { return }
         let safeEvent = PlaybackLogSanitizer.sanitize(event, secrets: maskedSecrets)
         let line = "\(formatter.string(from: Date())) \(safeEvent)"
         entries.append(line)

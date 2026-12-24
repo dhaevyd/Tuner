@@ -52,6 +52,46 @@ final class PlaybackLogSanitizerTests: XCTestCase {
             "\(NSURLErrorDomain) (-1009)"
         )
     }
+
+    func testShortSecretsOnlyMaskAtDelimiterBoundaries() {
+        let text = "television tv on tv.example.com /live/tv/password user=tv&x=1 wordtv tv"
+        let result = PlaybackLogSanitizer.sanitize(text, secrets: ["tv"])
+        XCTAssertTrue(result.contains("television"))
+        XCTAssertTrue(result.contains("tv.example.com"))
+        XCTAssertTrue(result.contains("wordtv"))
+        XCTAssertTrue(result.contains("/live/***/password"))
+        XCTAssertTrue(result.contains("user=***&x=1"))
+        XCTAssertFalse(result.contains(" tv "))
+        let single = PlaybackLogSanitizer.sanitize("playback a /play/a/1", secrets: ["a"])
+        XCTAssertTrue(single.contains("playback"))
+        XCTAssertTrue(single.contains("/play/***/1"))
+    }
+
+    func testSanitizeMasksPercentEncodedSecretsCaseInsensitively() {
+        let text = "failed john%2fdoe and john%2Fdoe here"
+        let result = PlaybackLogSanitizer.sanitize(text, secrets: ["john/doe"])
+        XCTAssertFalse(result.contains("john%2fdoe"))
+        XCTAssertFalse(result.contains("john%2Fdoe"))
+        XCTAssertEqual(result, "failed *** and *** here")
+    }
+
+    func testFallbackRedactStripsMalformedUserInfo() {
+        let result = PlaybackLogSanitizer.sanitize("bad http://user:pass@bad%zz/1.ts done", secrets: [])
+        XCTAssertFalse(result.contains("user"))
+        XCTAssertFalse(result.contains("pass"))
+        XCTAssertFalse(result.contains("pass@"))
+    }
+
+    func testRedactedURLMasksTwoSegmentAndTokenLikePaths() {
+        let twoSegment = URL(string: "http://cdn.example.com/auth/secret_token")!
+        XCTAssertEqual(PlaybackLogSanitizer.redactedURL(twoSegment), "http://cdn.example.com/***/***")
+        let noExtension = URL(string: "http://h/stream/12345")!
+        XCTAssertEqual(PlaybackLogSanitizer.redactedURL(noExtension), "http://h/***/***")
+        let token = URL(string: "http://h/v1/short/abcdef1234567890abcdef1234567890.ts")!
+        XCTAssertEqual(PlaybackLogSanitizer.redactedURL(token), "http://h/***/***/***")
+        let media = URL(string: "http://h/play/alice/s3cret/123.ts")!
+        XCTAssertEqual(PlaybackLogSanitizer.redactedURL(media), "http://h/***/***/***/123.ts")
+    }
 }
 
 final class StreamShapeTests: XCTestCase {
@@ -92,5 +132,25 @@ final class StreamShapeTests: XCTestCase {
         let candidates: [String?] = ["A", "B", nil, "C"]
         XCTAssertEqual(StreamShapeClassifier.orderedUserAgents(candidates, preferred: nil), [nil, "A", "B", "C"])
         XCTAssertEqual(StreamShapeClassifier.orderedUserAgents(candidates, preferred: "C"), ["C", "A", "B", nil])
+    }
+
+    func testOrderedUserAgentsKeepsExplicitCustomFirst() {
+        let candidates: [String?] = ["CustomUA", "A", "B", nil]
+        XCTAssertEqual(
+            StreamShapeClassifier.orderedUserAgents(
+                candidates,
+                preferred: "B",
+                explicitCustomUserAgent: "CustomUA"
+            ),
+            candidates
+        )
+        XCTAssertEqual(
+            StreamShapeClassifier.orderedUserAgents(
+                candidates,
+                preferred: "B",
+                explicitCustomUserAgent: "Tuner/1.0 (macOS)"
+            ),
+            ["B", "CustomUA", "A", nil]
+        )
     }
 }

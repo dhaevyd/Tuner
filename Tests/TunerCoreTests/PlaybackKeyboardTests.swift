@@ -121,6 +121,7 @@ final class PlaybackKeyboardTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(table.count, 20)
         XCTAssertTrue(table.contains { $0.keys.contains("Space") })
         XCTAssertTrue(table.contains { $0.action == "Start / Stop Recording (VLCKit)" && $0.keys == "R" })
+        XCTAssertTrue(table.contains { $0.action == "Playback Speed Up / Down" && $0.keys.contains(">") && $0.keys.contains("<") && $0.keys.contains(".") && $0.keys.contains(",") })
         XCTAssertEqual(Set(table.map(\.id)).count, table.count)
         XCTAssertFalse(PlaybackKeyboard.shortcutGroups.isEmpty)
     }

@@ -43,6 +43,7 @@ struct RecordingEntry: Identifiable, Codable, Sendable, Equatable {
     var exportedMP4Path: String? = nil
     var exportedMP4CreatedAt: Date? = nil
     var exportedMP4Note: String? = nil
+    var exportedMP4FileSizeBytes: Int64? = nil
 
     var localFileURL: URL? {
         let url = URL(fileURLWithPath: localFilePath)
@@ -54,6 +55,24 @@ struct RecordingEntry: Identifiable, Codable, Sendable, Equatable {
         guard let exportedMP4Path else { return nil }
         let url = URL(fileURLWithPath: exportedMP4Path)
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    /// Size of the currently available file: original TS, else MP4 (live or recorded), else last TS size.
+    var displayedFileSizeBytes: Int64 {
+        if let url = localFileURL,
+           let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+           let size = (attrs[.size] as? NSNumber)?.int64Value {
+            return size
+        }
+        if let url = exportedMP4URL,
+           let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+           let size = (attrs[.size] as? NSNumber)?.int64Value {
+            return size
+        }
+        if exportedMP4URL != nil, let stored = exportedMP4FileSizeBytes {
+            return stored
+        }
+        return fileSizeBytes
     }
 }
 
@@ -307,16 +326,25 @@ final class DownloadManager: NSObject {
         recordings[idx].exportedMP4Path = mp4URL.path
         recordings[idx].exportedMP4CreatedAt = Date()
         recordings[idx].exportedMP4Note = note
+        let attrs = try? FileManager.default.attributesOfItem(atPath: mp4URL.path)
+        recordings[idx].exportedMP4FileSizeBytes = (attrs?[.size] as? NSNumber)?.int64Value
         saveRecordings()
     }
 
-    func deleteRecordingSourceFile(id: UUID) {
+    /// Deletes the original `.ts` only when the validated MP4 has every required track and exists.
+    func deleteRecordingSourceFile(
+        id: UUID,
+        exportHasVideo: Bool,
+        exportHasAudio: Bool,
+        sourceHadVideoTracks: Bool
+    ) {
         guard let idx = recordings.firstIndex(where: { $0.id == id }) else { return }
+        guard exportHasVideo || exportHasAudio else { return }
+        guard !sourceHadVideoTracks || exportHasVideo else { return }
         let path = recordings[idx].localFilePath
         let mp4Path = recordings[idx].exportedMP4Path
-        if path != mp4Path {
-            try? FileManager.default.removeItem(atPath: path)
-        }
+        guard let mp4Path, mp4Path != path, recordings[idx].exportedMP4URL != nil else { return }
+        try? FileManager.default.removeItem(atPath: path)
     }
 
     func suggestedMP4URL(for recording: RecordingEntry) -> URL {
@@ -340,12 +368,15 @@ final class DownloadManager: NSObject {
         let channel = channelName.trimmingCharacters(in: .whitespacesAndNewlines)
         var titlePart = title.trimmingCharacters(in: .whitespacesAndNewlines)
         if !channel.isEmpty {
+            let boundaryCharacters: Set<Character> = [" ", "-", ":", "·", "–", "—", "|", "/", ","]
             for separator in ["\(channel) · ", "\(channel) - ", "\(channel): ", channel] {
-                if titlePart.hasPrefix(separator) {
-                    titlePart = String(titlePart.dropFirst(separator.count))
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    break
+                guard titlePart.hasPrefix(separator) else { continue }
+                let remainder = titlePart.dropFirst(separator.count)
+                if separator == channel, let first = remainder.first, !boundaryCharacters.contains(first) {
+                    continue
                 }
+                titlePart = String(remainder).trimmingCharacters(in: .whitespacesAndNewlines)
+                break
             }
         }
         let dateFormatter = DateFormatter()
@@ -377,8 +408,16 @@ final class DownloadManager: NSObject {
         while result.hasPrefix(".") {
             result.removeFirst()
         }
-        if result.count > 180 {
-            result = String(result.prefix(180)).trimmingCharacters(in: .whitespacesAndNewlines)
+        if result.utf8.count > 200 {
+            var truncated = ""
+            var byteCount = 0
+            for character in result {
+                let characterBytes = String(character).utf8.count
+                if byteCount + characterBytes > 200 { break }
+                truncated.append(character)
+                byteCount += characterBytes
+            }
+            result = truncated.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         return result.isEmpty ? "Recording" : result
     }

@@ -2,7 +2,7 @@ import AVFoundation
 import CoreMedia
 import Foundation
 
-struct RecordingExportValidationOutcome {
+struct RecordingExportValidationOutcome: Sendable {
     let hasVideo: Bool
     let hasAudio: Bool
     let duration: TimeInterval
@@ -10,7 +10,6 @@ struct RecordingExportValidationOutcome {
     let outputAudioCodecs: [String]
 }
 
-@MainActor
 enum RecordingMP4Validator {
     private struct LoadedAsset {
         let isPlayable: Bool
@@ -19,14 +18,18 @@ enum RecordingMP4Validator {
         let audio: [AVAssetTrack]
     }
 
+    private static let discontinuitySizeThresholdBytes: Int64 = 100 * 1024 * 1024
+
     static func validate(
         outputURL: URL,
         displayName: String,
         expectedSourceDuration: TimeInterval?,
         sourceAudioCodecs: [String],
-        sourceHadAudioTracks: Bool
+        sourceHadAudioTracks: Bool,
+        sourceHadVideoTracks: Bool
     ) async throws -> RecordingExportValidationOutcome {
         let fileName = displayName
+        let outputFileSize = fileSizeAt(outputURL)
         // The staging file ends in .mp4.part; tell AVFoundation the container.
         let asset = AVURLAsset(
             url: outputURL,
@@ -55,10 +58,27 @@ enum RecordingMP4Validator {
         guard !loaded.video.isEmpty || !loaded.audio.isEmpty else {
             throw RecordingExportError.validationFailed("\(fileName) has no video or audio tracks")
         }
-        try checkExpectedDuration(actual: seconds, expected: expectedSourceDuration, fileName: fileName)
+
+        if outputFileSize > discontinuitySizeThresholdBytes, seconds < 10.0 {
+            let mb = Int(outputFileSize / (1024 * 1024))
+            throw RecordingExportError.validationFailed(
+                "\(fileName) is \(mb) MB but reports only \(String(format: "%.2f", seconds))s "
+                + "— likely timestamp discontinuity or PCR reset in the source"
+            )
+        }
 
         let hasVideo = await anyPlayable(loaded.video)
         let hasAudio = await anyPlayable(loaded.audio)
+        guard hasVideo || hasAudio else {
+            throw RecordingExportError.validationFailed("\(fileName) has no playable video or audio tracks")
+        }
+        if sourceHadVideoTracks && !hasVideo {
+            throw RecordingExportError.validationFailed(
+                "\(fileName) lost its video track during export (source had video)"
+            )
+        }
+        try checkExpectedDuration(actual: seconds, expected: expectedSourceDuration, fileName: fileName)
+
         let outputCodecs = await audioCodecLabels(for: loaded.audio)
 
         return RecordingExportValidationOutcome(
@@ -76,14 +96,31 @@ enum RecordingMP4Validator {
         )
     }
 
+    private static func fileSizeAt(_ url: URL) -> Int64 {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else { return 0 }
+        return (attrs[.size] as? NSNumber)?.int64Value ?? 0
+    }
+
     private static func checkExpectedDuration(
         actual: TimeInterval,
         expected: TimeInterval?,
         fileName: String
     ) throws {
         guard let expected, expected > 0 else { return }
-        let tolerance = max(3.0, expected * 0.05)
-        guard abs(actual - expected) <= tolerance else {
+        let allowedShortfall = max(10.0, expected * 0.15)
+        let allowedExcess = max(3.0, expected * 0.05)
+        if actual < expected {
+            var minimumAllowed = expected - allowedShortfall
+            if expected < 10.0 {
+                minimumAllowed = max(minimumAllowed, expected * 0.5)
+            }
+            guard actual >= minimumAllowed else {
+                throw RecordingExportError.validationFailed(
+                    "duration \(String(format: "%.1f", actual))s differs from source "
+                    + "\(String(format: "%.1f", expected))s"
+                )
+            }
+        } else if actual - expected > allowedExcess {
             throw RecordingExportError.validationFailed(
                 "duration \(String(format: "%.1f", actual))s differs from source "
                 + "\(String(format: "%.1f", expected))s"
