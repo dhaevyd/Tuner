@@ -50,6 +50,10 @@ final class FullscreenPlayerWindowController: NSObject, NSWindowDelegate {
             appState?.exitPlayerFullscreen()
         }
 
+        NSApp.presentationOptions = [.autoHideMenuBar, .autoHideDock]
+        // Show the window before installing the hosting view so the video slot is created
+        // inside a visible window (surface ownership requires a visible window).
+        window.makeKeyAndOrderFront(nil)
         let hosting = NSHostingView(
             rootView: PlayerStageView(isCompact: false, surface: .fullscreen)
                 .environment(appState)
@@ -59,9 +63,6 @@ final class FullscreenPlayerWindowController: NSObject, NSWindowDelegate {
         hosting.autoresizingMask = [.width, .height]
         window.contentView = hosting
         window.setFrame(frame, display: true)
-
-        NSApp.presentationOptions = [.autoHideMenuBar, .autoHideDock]
-        window.makeKeyAndOrderFront(nil)
         self.window = window
     }
 

@@ -329,6 +329,7 @@ final class PersistenceStore {
     private var playlistsURL: URL { baseDirectory.appendingPathComponent("playlists.json") }
     private var historyURL: URL { baseDirectory.appendingPathComponent("history.json") }
     private var settingsURL: URL { baseDirectory.appendingPathComponent("settings.json") }
+    private var streamShapesURL: URL { baseDirectory.appendingPathComponent("stream_shapes.json") }
 
     private func catalogURL(for accountID: UUID) -> URL {
         catalogDirectory.appendingPathComponent("\(accountID.uuidString).json")
@@ -377,6 +378,25 @@ final class PersistenceStore {
 
     func saveSettings(_ settings: AppSettings) {
         enqueueWrite(settings, to: settingsURL)
+    }
+
+    /// Per-account remembered stream shapes (live and VOD separately). Stored in its own file
+    /// so older files without this key continue to decode untouched.
+    func loadStreamShapes() -> [UUID: AccountStreamShapeMemory] {
+        let raw = read([String: AccountStreamShapeMemory].self, from: streamShapesURL) ?? [:]
+        var result: [UUID: AccountStreamShapeMemory] = [:]
+        for (key, value) in raw {
+            if let id = UUID(uuidString: key) { result[id] = value }
+        }
+        return result
+    }
+
+    func saveStreamShapes(_ shapes: [UUID: AccountStreamShapeMemory]) {
+        var raw: [String: AccountStreamShapeMemory] = [:]
+        for (id, value) in shapes {
+            raw[id.uuidString] = value
+        }
+        enqueueWrite(raw, to: streamShapesURL)
     }
 
     /// Reads and decodes the catalog off the main thread so launch and account

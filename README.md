@@ -42,7 +42,7 @@ open Package.swift
 
 ## Keyboard Shortcuts
 
-Shortcuts are handled by a single local key monitor and work in the main window, the mini-player and fullscreen. They are ignored while typing in a text field or when a sheet, alert, popover or menu is open. The full, generated list is also available from **Help → Keyboard Shortcuts** and **Settings → Keyboard Shortcuts**.
+Shortcuts are handled by a single local key monitor and work in the main window, the mini-player and fullscreen. They are ignored when nothing is loaded, in any other window (Settings, Keyboard Shortcuts), while typing in a text field, while a list/sidebar or control has focus, or when a sheet, alert, popover, menu or detail overlay is open. Tab, Return/Enter and ⌘/⌃/⌥ combinations are never handled. The full, generated list is also available from **Help → Keyboard Shortcuts** and **Settings → Keyboard Shortcuts**.
 
 | Action | Shortcut |
 |---|---|
@@ -57,9 +57,9 @@ Shortcuts are handled by a single local key monitor and work in the main window,
 | Seek −30s / +30s (movies & episodes) | `J` / `L` |
 | Jump to 0%–90% (movies & episodes) | `0`–`9` |
 | Jump to Start | `Home` |
-| Playback Speed Up / Down (VOD) | `]` / `[` |
+| Playback Speed Up / Down (VOD) | `]` / `[`, `>` / `<`, `.` / `,` |
 | Reset Playback Speed (1×) | `\` |
-| Volume +5% / −5% | `=` / `−`, `⇧↑` / `⇧↓` |
+| Volume +5% / −5% | `=` / `+` / `−`, `⇧↑` / `⇧↓` |
 | Volume +5% / −5% (movies & episodes) | `↑` / `↓` |
 | Mute / Unmute | `M` |
 | Cycle Subtitles (including Off) | `C` |

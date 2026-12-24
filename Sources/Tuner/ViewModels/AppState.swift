@@ -247,7 +247,9 @@ final class AppState {
     @ObservationIgnored private var settingsSaveTask: Task<Void, Never>?
     @ObservationIgnored private var playingSeriesDetailsTask: Task<Void, Never>?
     @ObservationIgnored private var keyboardController: PlaybackKeyboardController?
+    @ObservationIgnored private weak var mainWindowReference: NSWindow?
     @ObservationIgnored private var previousLiveChannelID: String?
+    @ObservationIgnored private var streamShapeMemory: [UUID: AccountStreamShapeMemory] = [:]
     @ObservationIgnored private var catalogCachedSavedAt: [UUID: Date] = [:]
     @ObservationIgnored private var liveSearchDebounceTask: Task<Void, Never>?
     @ObservationIgnored private var moviesSearchDebounceTask: Task<Void, Never>?
@@ -295,6 +297,7 @@ final class AppState {
         self.playlists = store.loadPlaylists()
         self.selectedPlaylistID = playlists.first?.id
         self.history = store.loadHistory()
+        self.streamShapeMemory = store.loadStreamShapes()
         self.activeAccountID = accounts.first(where: { $0.isEnabled })?.id ?? accounts.first?.id
 
         playerEngine.preferredBackend = settings.playbackBackend
@@ -354,6 +357,17 @@ final class AppState {
         downloadManager.isStreamProbeAllowed = { [weak self] accountID in
             self?.shouldProbeExpectedSize(for: accountID) ?? false
         }
+
+        playerEngine.rememberedShapeProvider = { [weak self] accountID, isLive in
+            self?.rememberedStreamShape(for: accountID, isLive: isLive)
+        }
+        playerEngine.onStreamShapeSucceeded = { [weak self] accountID, isLive, shape, userAgent in
+            self?.rememberStreamShape(accountID: accountID, isLive: isLive, shape: shape, userAgent: userAgent)
+        }
+        playerEngine.onRememberedShapeFailed = { [weak self] accountID, isLive, shape in
+            self?.recordRememberedShapeFailure(accountID: accountID, isLive: isLive, shape: shape)
+        }
+        updateLogSecrets()
 
         miniPlayerController.onUserCloseRequest = { [weak self] in
             self?.handleMiniPlayerUserCloseRequest() ?? true
@@ -1017,7 +1031,9 @@ final class AppState {
         }
         accounts[idx] = updated
         store.saveAccounts(accounts)
+        clearRememberedShape(for: updated.id, reason: "account edited")
         if activeAccountID == updated.id {
+            updateLogSecrets()
             clearDetailCaches()
             Task { await syncActiveAccount(includeEPG: true) }
         }
@@ -1029,6 +1045,7 @@ final class AppState {
         catalogCachedSavedAt.removeValue(forKey: account.id)
         accounts.removeAll { $0.id == account.id }
         store.saveAccounts(accounts)
+        clearRememberedShape(for: account.id, reason: "account deleted")
 
         if activeAccountID == account.id {
             invalidateAccountWork()
@@ -1044,6 +1061,7 @@ final class AppState {
             if let nextID = activeAccountID {
                 startCatalogLoad(for: nextID, forceSync: false)
             }
+            updateLogSecrets()
         }
     }
 
@@ -1064,6 +1082,7 @@ final class AppState {
         epgDatabase = .empty
         shortEPGByChannelID = [:]
         resetStageStates()
+        updateLogSecrets()
         startCatalogLoad(for: id, forceSync: autoSync)
     }
 
@@ -1551,24 +1570,18 @@ final class AppState {
         _ channel: LiveChannel,
         keepFullscreen: Bool = false,
         keepCurrentSurface: Bool = false,
-        recordPrevious: Bool = true
+        onStarted: (() -> Void)? = nil
     ) {
         pendingChannelStepTask?.cancel()
         pendingChannelStepTask = nil
-        if recordPrevious,
-           let playing = playerEngine.currentItem,
-           playing.isLive,
-           let oldID = playing.liveChannel?.id,
-           oldID != channel.id {
-            previousLiveChannelID = oldID
-        }
         selectedLiveChannelID = channel.id
         let item = channel.asPlayableItem()
         startPlayback(
             item: item,
             resume: false,
             keepFullscreen: keepFullscreen,
-            keepCurrentSurface: keepCurrentSurface
+            keepCurrentSurface: keepCurrentSurface,
+            onStarted: onStarted
         )
     }
 
@@ -1584,15 +1597,16 @@ final class AppState {
             playerEngine.postOSDMessage(icon: "clock.arrow.circlepath", text: "No Previous Channel")
             return
         }
-        let currentID = current.liveChannel?.id ?? selectedLiveChannelID
-        previousLiveChannelID = currentID
+        // previousLiveChannelID is swapped inside performStartPlayback once the switch is
+        // actually allowed to start (recording confirmation may be cancelled).
         playLiveChannel(
             previous,
             keepFullscreen: isPlayerFullscreen,
             keepCurrentSurface: true,
-            recordPrevious: false
+            onStarted: { [weak self] in
+                self?.playerEngine.postOSDMessage(icon: "backward.end.fill", text: "Previous: \(previous.name)")
+            }
         )
-        playerEngine.postOSDMessage(icon: "backward.end.fill", text: "Previous: \(previous.name)")
     }
 
     /// Whether opening a movie detail sheet may probe the stream for its download size.
@@ -1659,7 +1673,8 @@ final class AppState {
         series: VODSeries? = nil,
         details: VODSeriesDetails? = nil,
         keepFullscreen: Bool = false,
-        keepCurrentSurface: Bool = false
+        keepCurrentSurface: Bool = false,
+        onStarted: (() -> Void)? = nil
     ) {
         if settings.autoFallbackToExternalPlayer && item.isLikelyUnsupportedByAVPlayer {
             openInExternalPlayer(item)
@@ -1673,7 +1688,8 @@ final class AppState {
                     series: series,
                     details: details,
                     keepFullscreen: keepFullscreen,
-                    keepCurrentSurface: keepCurrentSurface
+                    keepCurrentSurface: keepCurrentSurface,
+                    onStarted: onStarted
                 )
             }
             return
@@ -1684,7 +1700,8 @@ final class AppState {
             series: series,
             details: details,
             keepFullscreen: keepFullscreen,
-            keepCurrentSurface: keepCurrentSurface
+            keepCurrentSurface: keepCurrentSurface,
+            onStarted: onStarted
         )
     }
 
@@ -1694,7 +1711,8 @@ final class AppState {
         series: VODSeries? = nil,
         details: VODSeriesDetails? = nil,
         keepFullscreen: Bool = false,
-        keepCurrentSurface: Bool = false
+        keepCurrentSurface: Bool = false,
+        onStarted: (() -> Void)? = nil
     ) {
         let home = homeSection(for: item)
         let stayFullscreen = keepFullscreen && (playerPresentation == .fullscreen || fullscreenController.isVisible)
@@ -1784,6 +1802,16 @@ final class AppState {
             playerEngine.stopRecording()
         }
 
+        // Remember the outgoing live channel only once the switch is actually happening.
+        if item.kind == .live, let channel = item.liveChannel {
+            if let playing = playerEngine.currentItem,
+               playing.isLive,
+               let oldID = playing.liveChannel?.id,
+               oldID != channel.id {
+                previousLiveChannelID = oldID
+            }
+        }
+
         let maxConnections = accounts.first(where: { $0.id == item.accountID })?.accountInfo?.maxConnections
         if let maxConnections, maxConnections <= 1 {
             downloadManager.cancelActiveProbes()
@@ -1803,10 +1831,24 @@ final class AppState {
                 fullscreenController.show(appState: self, onScreen: mainAppWindow()?.screen)
             }
         } else if stayMiniPlayer {
-            presentMiniPlayer()
+            playerPresentation = .miniPlayer
+            if !miniPlayerController.isVisible {
+                miniPlayerController.show(appState: self)
+            } else {
+                miniPlayerController.updateTitle(item.title)
+            }
         } else {
             playerPresentation = .inline
         }
+
+        // Clicking a list row starts playback: move first responder to the video slot so the
+        // channel list does not keep capturing arrows and letters intended for playback keys.
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.playerEngine.focusActiveVideoSlot()
+        }
+        onStarted?()
 
         if item.kind == .live, let channel = item.liveChannel {
             Task { _ = await loadShortEPG(for: channel) }
@@ -1988,11 +2030,12 @@ final class AppState {
 
     func enterPlayerFullscreen() {
         guard playerEngine.currentItem != nil else { return }
+        let preferredScreen = miniPlayerController.currentScreen ?? mainAppWindow()?.screen
         if playerPresentation == .miniPlayer || miniPlayerController.isVisible {
             miniPlayerController.close()
         }
         playerPresentation = .fullscreen
-        fullscreenController.show(appState: self, onScreen: mainAppWindow()?.screen)
+        fullscreenController.show(appState: self, onScreen: preferredScreen)
     }
 
     func exitPlayerFullscreen() {
@@ -2123,17 +2166,11 @@ final class AppState {
     // MARK: - Keyboard Actions & Focus
 
     func releaseTextInputFocus() {
-        var windows: [NSWindow] = []
-        if let key = NSApp.keyWindow { windows.append(key) }
-        if let main = NSApp.mainWindow, !windows.contains(where: { $0 === main }) { windows.append(main) }
-        for window in NSApp.windows where !(window is NSPanel) && !windows.contains(where: { $0 === window }) {
-            windows.append(window)
-        }
-        for window in windows {
-            let responder = window.firstResponder
-            if responder is NSTextView || responder is NSTextField || responder is NSSearchField {
-                window.makeFirstResponder(nil)
-            }
+        // Only clear text focus in the playback window that owns it (never Settings or sheets).
+        guard let key = NSApp.keyWindow, isPlaybackWindow(key), !key.isSheet else { return }
+        let responder = key.firstResponder
+        if responder is NSTextView || responder is NSTextField || responder is NSSearchField {
+            key.makeFirstResponder(nil)
         }
     }
 
@@ -2234,7 +2271,7 @@ final class AppState {
                 text: isMiniPlayerPresented ? "Mini-Player" : "Returned to App"
             )
         case .toggleStreamInfo:
-            guard playerEngine.currentItem != nil else { return true }
+            guard playerEngine.currentItem != nil, !isMiniPlayerPresented else { return true }
             isStreamInfoPopoverPresented.toggle()
             playerEngine.postOSDMessage(icon: "info.circle", text: "Stream Info")
         default:
@@ -2350,8 +2387,100 @@ final class AppState {
         restorePresentationAfterFullscreen()
     }
 
-    private func mainAppWindow() -> NSWindow? {
-        NSApp.windows.first { !($0 is NSPanel) && $0.canBecomeMain }
+    func registerMainWindow(_ window: NSWindow?) {
+        mainWindowReference = window
+        playerEngine.mainWindow = window
+    }
+
+    /// The one main app window captured from the main WindowGroup content. Never guesses from
+    /// "first window that can become main" (which could be Settings or Keyboard Shortcuts).
+    func mainAppWindow() -> NSWindow? {
+        mainWindowReference
+    }
+
+    /// The three windows where playback shortcuts are allowed.
+    func isPlaybackWindow(_ window: NSWindow) -> Bool {
+        if let main = mainWindowReference, window === main { return true }
+        if let mini = miniPlayerController.panelForKeyboardEvents, window === mini { return true }
+        if let fullscreen = fullscreenController.windowForKeyboardEvents, window === fullscreen { return true }
+        return false
+    }
+
+    // MARK: - Remembered Stream Shapes
+
+    private func rememberedStreamShape(for accountID: UUID, isLive: Bool) -> RememberedStreamShape? {
+        let memory = streamShapeMemory[accountID]
+        return isLive ? memory?.live : memory?.vod
+    }
+
+    private func rememberStreamShape(
+        accountID: UUID,
+        isLive: Bool,
+        shape: StreamShape,
+        userAgent: String?
+    ) {
+        var memory = streamShapeMemory[accountID] ?? AccountStreamShapeMemory()
+        let entry = RememberedStreamShape(shape: shape, userAgent: userAgent, consecutiveFailures: 0)
+        if isLive {
+            memory.live = entry
+        } else {
+            memory.vod = entry
+        }
+        streamShapeMemory[accountID] = memory
+        store.saveStreamShapes(streamShapeMemory)
+    }
+
+    private func recordRememberedShapeFailure(accountID: UUID, isLive: Bool, shape: StreamShape) {
+        guard var memory = streamShapeMemory[accountID] else { return }
+        let current = isLive ? memory.live : memory.vod
+        guard let current, current.shape == shape else { return }
+        let failures = current.consecutiveFailures + 1
+        if failures >= 2 {
+            if isLive {
+                memory.live = nil
+            } else {
+                memory.vod = nil
+            }
+            streamShapeMemory[accountID] = memory
+            store.saveStreamShapes(streamShapeMemory)
+            PlaybackLog.shared.log(
+                "remembered stream shape cleared account=\(accountID.uuidString) "
+                + "kind=\(isLive ? "live" : "vod") failures=\(failures)"
+            )
+        } else {
+            let updated = RememberedStreamShape(shape: current.shape, userAgent: current.userAgent, consecutiveFailures: failures)
+            if isLive {
+                memory.live = updated
+            } else {
+                memory.vod = updated
+            }
+            streamShapeMemory[accountID] = memory
+            store.saveStreamShapes(streamShapeMemory)
+            PlaybackLog.shared.log(
+                "remembered stream shape failure account=\(accountID.uuidString) "
+                + "kind=\(isLive ? "live" : "vod") failures=\(failures)"
+            )
+        }
+    }
+
+    private func clearRememberedShape(for accountID: UUID, reason: String) {
+        guard streamShapeMemory.removeValue(forKey: accountID) != nil else { return }
+        store.saveStreamShapes(streamShapeMemory)
+        PlaybackLog.shared.log(
+            "remembered stream shape cleared account=\(accountID.uuidString) reason=\(reason)"
+        )
+    }
+
+    private func updateLogSecrets() {
+        var secrets: [String] = []
+        if let account = activeAccount {
+            secrets.append(account.username)
+            if let password = KeychainStore.loadPassword(accountID: account.id) {
+                secrets.append(password)
+            }
+        }
+        PlaybackLog.shared.setMaskedSecrets(secrets)
+        playerEngine.setSensitiveStrings(secrets)
     }
 
     // MARK: - Favorites, Playlists & History

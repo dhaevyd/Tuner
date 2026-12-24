@@ -133,7 +133,7 @@ public enum PlaybackKeyboard {
         case .letterA: return .action(.cycleAudio)
         case .letterZ: return .action(.cycleAspectRatio)
         case .letterI: return .action(.toggleStreamInfo)
-        case .other: return .consume
+        case .other: return .passThrough
         }
     }
 
@@ -145,12 +145,12 @@ public enum PlaybackKeyboard {
         case .letterJ: return .action(.seekRelative(-30))
         case .letterL: return .action(.seekRelative(30))
         case .digit(let digit):
-            guard (0...9).contains(digit) else { return .consume }
+            guard (0...9).contains(digit) else { return .passThrough }
             return .action(.seekToFraction(Double(digit) * 0.1))
         case .home:
             return .action(.seekToStart)
         default:
-            return .consume
+            return .passThrough
         }
     }
 
@@ -165,7 +165,7 @@ public enum PlaybackKeyboard {
             if shift { return .action(.volumeDelta(-0.05)) }
             return isLive ? .action(.channelStep(1)) : .action(.volumeDelta(-0.05))
         default:
-            return .consume
+            return .passThrough
         }
     }
 
@@ -175,21 +175,21 @@ public enum PlaybackKeyboard {
             if isLive { return .action(.channelStep(shift ? -1 : 1)) }
             return .action(shift ? .previousEpisode : .nextEpisode)
         case .backspace:
-            return isLive ? .action(.previousChannel) : .consume
+            return isLive ? .action(.previousChannel) : .passThrough
         case .letterR:
-            return isLive ? .action(.toggleRecording) : .consume
+            return isLive ? .action(.toggleRecording) : .passThrough
         default:
-            return .consume
+            return .passThrough
         }
     }
 
     private static func resolveSpeedKey(key: PlaybackKey, isLive: Bool) -> PlaybackKeyResolution {
-        if isLive { return .consume }
+        if isLive { return .passThrough }
         switch key {
         case .rightBracket: return .action(.stepPlaybackRate(1))
         case .leftBracket: return .action(.stepPlaybackRate(-1))
         case .backslash: return .action(.resetPlaybackRate)
-        default: return .consume
+        default: return .passThrough
         }
     }
 
@@ -207,10 +207,10 @@ public enum PlaybackKeyboard {
         .init(group: "Seeking (Movies & Episodes)", action: "Seek −30s / +30s", keys: "J / L"),
         .init(group: "Seeking (Movies & Episodes)", action: "Jump to 0%–90%", keys: "0–9"),
         .init(group: "Seeking (Movies & Episodes)", action: "Jump to Start", keys: "Home"),
-        .init(group: "Seeking (Movies & Episodes)", action: "Playback Speed Up / Down", keys: "] / ["),
+        .init(group: "Seeking (Movies & Episodes)", action: "Playback Speed Up / Down", keys: "] / [ (or > / <)"),
         .init(group: "Seeking (Movies & Episodes)", action: "Reset Playback Speed (1×)", keys: "\\"),
 
-        .init(group: "Audio & Video", action: "Volume +5% / −5%", keys: "= / −, ⇧↑ / ⇧↓"),
+        .init(group: "Audio & Video", action: "Volume +5% / −5%", keys: "= / + / −, ⇧↑ / ⇧↓"),
         .init(group: "Audio & Video", action: "Volume +5% / −5% (Movies & Episodes)", keys: "↑ / ↓"),
         .init(group: "Audio & Video", action: "Mute / Unmute", keys: "M"),
         .init(group: "Audio & Video", action: "Cycle Subtitles (including Off)", keys: "C"),

@@ -8,7 +8,12 @@ struct KeyboardShortcutsView: View {
             VStack(alignment: .leading, spacing: 18) {
                 Text("Keyboard Shortcuts")
                     .font(.title2.weight(.semibold))
-                Text("Shortcuts work in the main window, the mini-player and fullscreen. They are ignored while typing in a text field or when a sheet, alert, popover or menu is open.")
+                Text(
+                    "Shortcuts work in the main window, the mini-player and fullscreen. "
+                    + "They are ignored when nothing is loaded, in other windows, while typing in "
+                    + "a text field or while a list or control has focus, and when a sheet, alert, "
+                    + "popover, menu or detail overlay is open."
+                )
                     .font(.caption)
                     .foregroundStyle(.secondary)
 

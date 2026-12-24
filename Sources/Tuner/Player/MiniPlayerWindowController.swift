@@ -17,6 +17,9 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
     /// Exposed so the keyboard monitor can recognise the mini-player as a playback window.
     var panelForKeyboardEvents: NSPanel? { panel }
 
+    /// Screen the mini-player currently sits on (used when opening fullscreen from it).
+    var currentScreen: NSScreen? { panel?.screen }
+
     func show(appState: AppState) {
         isProgrammaticClose = false
         if let existing = panel {
@@ -48,15 +51,6 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         panel.standardWindowButton(.miniaturizeButton)?.isHidden = true
         panel.delegate = self
 
-        let hosting = NSHostingView(
-            rootView: PlayerStageView(isCompact: true, surface: .miniPlayer)
-                .environment(appState)
-                .preferredColorScheme(.dark)
-        )
-        hosting.frame = contentRect
-        hosting.autoresizingMask = [.width, .height]
-        panel.contentView = hosting
-
         if let screen = NSScreen.main {
             let visible = screen.visibleFrame
             let origin = NSPoint(
@@ -66,8 +60,18 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
             panel.setFrameOrigin(origin)
         }
 
+        // Order the panel front before installing the hosting view so its video slot is
+        // created inside a visible window (surface ownership requires a visible window).
         panel.makeKeyAndOrderFront(nil)
         self.panel = panel
+        let hosting = NSHostingView(
+            rootView: PlayerStageView(isCompact: true, surface: .miniPlayer)
+                .environment(appState)
+                .preferredColorScheme(.dark)
+        )
+        hosting.frame = contentRect
+        hosting.autoresizingMask = [.width, .height]
+        panel.contentView = hosting
     }
 
     func updateTitle(_ title: String?) {

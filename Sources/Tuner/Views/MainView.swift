@@ -108,6 +108,9 @@ struct MainView: View {
         } message: {
             Text("A live recording is in progress. Continuing will end the recording and save what has been recorded so far.")
         }
+        .background(WindowAccessor { window in
+            state.registerMainWindow(window)
+        })
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.willExitFullScreenNotification)) { _ in
             state.handleWindowWillExitFullScreen()
         }
@@ -214,5 +217,39 @@ struct MainView: View {
         Label(label, systemImage: icon)
             .font(.caption)
             .foregroundStyle(.secondary)
+    }
+}
+
+/// Captures the main app window from the main WindowGroup content so playback parking and
+/// "bring main window forward" never guess from NSApp.windows.
+private struct WindowAccessor: NSViewRepresentable {
+    let onWindowChange: (NSWindow?) -> Void
+
+    func makeNSView(context: Context) -> WindowProbeView {
+        let view = WindowProbeView()
+        view.onWindowChange = onWindowChange
+        return view
+    }
+
+    func updateNSView(_ nsView: WindowProbeView, context: Context) {
+        nsView.onWindowChange = onWindowChange
+        nsView.notifyIfNeeded()
+    }
+}
+
+private final class WindowProbeView: NSView {
+    var onWindowChange: ((NSWindow?) -> Void)?
+    private weak var lastWindow: NSWindow?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        notifyIfNeeded()
+    }
+
+    func notifyIfNeeded() {
+        if lastWindow !== window {
+            lastWindow = window
+            onWindowChange?(window)
+        }
     }
 }

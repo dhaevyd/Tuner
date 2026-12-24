@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import TunerCore
 
 /// In-memory ring buffer plus an append-only log at ~/Library/Logs/Tuner/playback.log.
 /// File writes (and rotation) happen off the main thread. Never log raw credentials or URLs.
@@ -10,6 +11,8 @@ final class PlaybackLog {
     private let maxEntries = 500
     private let maxFileSize = 1_000_000
     private var entries: [String] = []
+    /// Current account credentials for masking only; never written anywhere.
+    private var maskedSecrets: [String] = []
     private let writeQueue = DispatchQueue(label: "com.tuner.playback-log", qos: .utility)
     private let formatter: DateFormatter
 
@@ -28,8 +31,14 @@ final class PlaybackLog {
 
     }
 
+    /// Updates the credentials that are masked out of every subsequent log line.
+    func setMaskedSecrets(_ secrets: [String]) {
+        maskedSecrets = secrets.filter { !$0.isEmpty }
+    }
+
     func log(_ event: String) {
-        let line = "\(formatter.string(from: Date())) \(event)"
+        let safeEvent = PlaybackLogSanitizer.sanitize(event, secrets: maskedSecrets)
+        let line = "\(formatter.string(from: Date())) \(safeEvent)"
         entries.append(line)
         if entries.count > maxEntries {
             entries.removeFirst(entries.count - maxEntries)

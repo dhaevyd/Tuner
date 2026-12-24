@@ -347,6 +347,13 @@ struct PlayerStageView: View {
                 scheduleHide()
             }
         }
+        .onChange(of: showRecordPopover) { _, showing in
+            if showing {
+                hideTask?.cancel()
+            } else if engine.isPlaying {
+                scheduleHide()
+            }
+        }
     }
 
     private var isFailed: Bool {
@@ -1043,10 +1050,22 @@ struct PlayerStageView: View {
             try? await Task.sleep(nanoseconds: 220_000_000)
             guard !Task.isCancelled else { return }
             switch engine.status {
-            case .playing, .paused, .buffering:
-                let willPause = engine.isPlaying
+            case .playing:
                 state.togglePlayback()
-                showTapFeedback(icon: willPause ? "pause.fill" : "play.fill")
+                showTapFeedback(icon: "pause.fill")
+                revealControls()
+            case .paused:
+                state.togglePlayback()
+                showTapFeedback(icon: "play.fill")
+                revealControls()
+            case .buffering where engine.isMidStreamBuffering:
+                // Mid-stream buffering can be paused by the user.
+                state.togglePlayback()
+                showTapFeedback(icon: "pause.fill")
+                revealControls()
+            case .loading, .buffering:
+                // Initial loading: togglePlayback posts the Loading… OSD; do not flash play.fill.
+                state.togglePlayback()
                 revealControls()
             default:
                 revealControls()
@@ -1082,7 +1101,7 @@ struct PlayerStageView: View {
         guard engine.isPlaying else { return }
         hideTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
-            guard !Task.isCancelled, engine.isPlaying, !isFailed, !state.isStreamInfoPopoverPresented, !isScrubbing else { return }
+            guard !Task.isCancelled, engine.isPlaying, !isFailed, !state.isStreamInfoPopoverPresented, !showRecordPopover, !isScrubbing else { return }
             withAnimation(.easeInOut(duration: 0.25)) {
                 showControls = false
             }

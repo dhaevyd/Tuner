@@ -69,21 +69,21 @@ final class PlaybackKeyboardTests: XCTestCase {
         XCTAssertEqual(resolve(.letterN, kind: .live), .action(.channelStep(1)))
         XCTAssertEqual(resolve(.letterN, .shift, kind: .live), .action(.channelStep(-1)))
         XCTAssertEqual(resolve(.backspace, kind: .live), .action(.previousChannel))
-        XCTAssertEqual(resolve(.backspace, kind: .movie), .consume)
+        XCTAssertEqual(resolve(.backspace, kind: .movie), .passThrough)
     }
 
     func testSpeedKeysAreVODOnly() {
         XCTAssertEqual(resolve(.rightBracket, kind: .movie), .action(.stepPlaybackRate(1)))
         XCTAssertEqual(resolve(.leftBracket, kind: .series), .action(.stepPlaybackRate(-1)))
         XCTAssertEqual(resolve(.backslash, kind: .movie), .action(.resetPlaybackRate))
-        XCTAssertEqual(resolve(.rightBracket, kind: .live), .consume)
-        XCTAssertEqual(resolve(.leftBracket, kind: .live), .consume)
-        XCTAssertEqual(resolve(.backslash, kind: .live), .consume)
+        XCTAssertEqual(resolve(.rightBracket, kind: .live), .passThrough)
+        XCTAssertEqual(resolve(.leftBracket, kind: .live), .passThrough)
+        XCTAssertEqual(resolve(.backslash, kind: .live), .passThrough)
     }
 
     func testRecordingOnlyOnLive() {
         XCTAssertEqual(resolve(.letterR, kind: .live), .action(.toggleRecording))
-        XCTAssertEqual(resolve(.letterR, kind: .movie), .consume)
+        XCTAssertEqual(resolve(.letterR, kind: .movie), .passThrough)
     }
 
     func testCommandControlOptionPassThrough() {
@@ -95,8 +95,17 @@ final class PlaybackKeyboardTests: XCTestCase {
         XCTAssertEqual(resolve(.space, [.shift, .command]), .passThrough)
     }
 
-    func testUnknownPlainKeyIsConsumedWithoutBeep() {
-        XCTAssertEqual(resolve(.other("q")), .consume)
+    func testUnknownPlainKeyIsPassedThrough() {
+        XCTAssertEqual(resolve(.other("q")), .passThrough)
+        XCTAssertEqual(resolve(.other("\t")), .passThrough)
+        XCTAssertEqual(resolve(.other("\r")), .passThrough)
+    }
+
+    func testUnboundOrInapplicableKeysPassThrough() {
+        XCTAssertEqual(resolve(.digit(12)), .passThrough)
+        XCTAssertEqual(resolve(.letterR, kind: .movie), .passThrough)
+        XCTAssertEqual(resolve(.backspace, kind: .series), .passThrough)
+        XCTAssertEqual(resolve(.leftBracket, kind: .live), .passThrough)
     }
 
     func testRepeatRules() {
