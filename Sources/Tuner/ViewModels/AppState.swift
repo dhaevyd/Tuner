@@ -233,6 +233,7 @@ final class AppState {
     let miniPlayerController = MiniPlayerWindowController()
     let fullscreenController = FullscreenPlayerWindowController()
     let downloadManager = DownloadManager()
+    let recordingExportManager: RecordingExportManager
     private let store = PersistenceStore()
     private let xtreamClient = XtreamClient()
     private var epgSyncTask: Task<Void, Never>?
@@ -292,6 +293,7 @@ final class AppState {
 
     init() {
         self.settings = store.loadSettings()
+        self.recordingExportManager = RecordingExportManager(downloadManager: downloadManager)
         self.accounts = store.loadAccounts()
         self.favoriteIDs = store.loadFavoriteIDs()
         self.playlists = store.loadPlaylists()
@@ -317,13 +319,38 @@ final class AppState {
         }
         playerEngine.onRecordingSaved = { [weak self] url, title, channelName, duration in
             guard let self else { return }
-            self.downloadManager.registerRecording(
+            let recording = self.downloadManager.registerRecording(
                 fileURL: url,
                 title: title,
                 channelName: channelName,
                 durationSeconds: duration
             )
             self.bannerMessage = "Saved recording \"\(title)\" to Downloads & Recordings."
+            if self.settings.autoConvertRecordingsToMP4 {
+                self.recordingExportManager.enqueue(
+                    recordingID: recording.id,
+                    overwriteExisting: false,
+                    deleteOriginalOnSuccess: self.settings.deleteOriginalTSAfterMP4Conversion,
+                    isAutomatic: true
+                )
+            }
+        }
+        recordingExportManager.onEvent = { [weak self] event in
+            guard let self else { return }
+            switch event {
+            case .started(let title):
+                self.bannerMessage = "Exporting \"\(title)\" to MP4…"
+            case .finished(let title, let result):
+                var message = "MP4 export finished: \"\(title)\" (video: \(result.hasVideo ? "yes" : "no"), audio: \(result.hasAudio ? "yes" : "no"))"
+                if let note = result.audioNote {
+                    message += " — \(note)"
+                }
+                self.bannerMessage = message
+            case .failed(let title, let reason):
+                self.errorMessage = "MP4 export failed for \"\(title)\": \(reason)"
+            case .cancelled(let title):
+                self.bannerMessage = "MP4 export cancelled: \"\(title)\""
+            }
         }
 
         playerEngine.mediaSession.onPlay = { [weak self] in
@@ -1893,15 +1920,50 @@ final class AppState {
     }
 
     func playLocalRecording(_ recording: RecordingEntry) {
-        guard let url = recording.localFileURL else {
+        guard let url = recording.localFileURL ?? recording.exportedMP4URL else {
             errorMessage = "Recording file not found on disk."
             return
         }
+        playRecordingFile(recording, url: url)
+    }
+
+    func playRecordingMP4(_ recording: RecordingEntry) {
+        guard let url = recording.exportedMP4URL else {
+            errorMessage = "MP4 file not found on disk."
+            return
+        }
+        playRecordingFile(recording, url: url)
+    }
+
+    func exportRecording(_ recording: RecordingEntry, again: Bool = false) {
+        guard recording.localFileURL != nil else {
+            errorMessage = "Recording file not found on disk."
+            return
+        }
+        recordingExportManager.enqueue(
+            recordingID: recording.id,
+            overwriteExisting: again,
+            deleteOriginalOnSuccess: false,
+            isAutomatic: false
+        )
+    }
+
+    func cancelRecordingExport(id: UUID) {
+        recordingExportManager.cancel(recordingID: id)
+    }
+
+    func deleteRecording(id: UUID) {
+        recordingExportManager.cancel(recordingID: id)
+        downloadManager.deleteRecording(id: id)
+    }
+
+    private func playRecordingFile(_ recording: RecordingEntry, url: URL) {
+        let isMP4 = url.pathExtension.lowercased() == "mp4"
         let item = PlayableItem(
-            id: "rec-\(recording.id.uuidString)",
+            id: "rec-\(recording.id.uuidString)\(isMP4 ? "-mp4" : "")",
             accountID: activeAccountID ?? UUID(),
             title: recording.title,
-            subtitle: "Recorded · \(recording.channelName)",
+            subtitle: "Recorded\(isMP4 ? " (MP4)" : "") · \(recording.channelName)",
             streamURL: url,
             artworkURL: nil,
             kind: .movie,

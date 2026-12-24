@@ -255,6 +255,8 @@ struct AppSettings: Codable, Sendable, Equatable {
     var volume: Float = 1.0
     var isMuted: Bool = false
     var aspectRatio: AspectRatioMode = .fit
+    var autoConvertRecordingsToMP4: Bool = false
+    var deleteOriginalTSAfterMP4Conversion: Bool = false
 
     init() {}
 
@@ -273,6 +275,8 @@ struct AppSettings: Codable, Sendable, Equatable {
         volume = min(1, max(0, (try? c.decode(Float.self, forKey: .volume)) ?? 1.0))
         isMuted = (try? c.decode(Bool.self, forKey: .isMuted)) ?? false
         aspectRatio = (try? c.decode(AspectRatioMode.self, forKey: .aspectRatio)) ?? .fit
+        autoConvertRecordingsToMP4 = (try? c.decode(Bool.self, forKey: .autoConvertRecordingsToMP4)) ?? false
+        deleteOriginalTSAfterMP4Conversion = (try? c.decode(Bool.self, forKey: .deleteOriginalTSAfterMP4Conversion)) ?? false
     }
 }
 

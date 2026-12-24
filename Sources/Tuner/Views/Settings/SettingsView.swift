@@ -144,6 +144,29 @@ struct SettingsView: View {
                 }
             }
 
+            Section("Recordings") {
+                Toggle(
+                    "Convert recordings to MP4 automatically",
+                    isOn: Binding(
+                        get: { state.settings.autoConvertRecordingsToMP4 },
+                        set: { value in state.updateSettings { $0.autoConvertRecordingsToMP4 = value } }
+                    )
+                )
+
+                Toggle(
+                    "Delete the original .ts after a successful conversion",
+                    isOn: Binding(
+                        get: { state.settings.deleteOriginalTSAfterMP4Conversion },
+                        set: { value in state.updateSettings { $0.deleteOriginalTSAfterMP4Conversion = value } }
+                    )
+                )
+                .disabled(!state.settings.autoConvertRecordingsToMP4)
+
+                Text("MP4 exports remux video and audio without re-encoding. Original recordings are kept unless the delete option is on.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Section("Cache & Maintenance") {
                 HStack {
                     Text("Cached logos, posters, and Xtream catalogs")

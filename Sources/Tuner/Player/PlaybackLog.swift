@@ -82,6 +82,11 @@ final class PlaybackLog {
         entries.joined(separator: "\n")
     }
 
+    /// Blocks until queued file writes finish (used before a command-line mode exits).
+    func flush() {
+        writeQueue.sync {}
+    }
+
     func copyToClipboard() {
         let text = snapshot()
         let pasteboard = NSPasteboard.general

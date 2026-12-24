@@ -1,7 +1,6 @@
 import AppKit
 import SwiftUI
 
-@main
 struct TunerApp: App {
     @State private var appState = AppState()
 

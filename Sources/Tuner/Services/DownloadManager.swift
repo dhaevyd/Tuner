@@ -40,9 +40,19 @@ struct RecordingEntry: Identifiable, Codable, Sendable, Equatable {
     let createdAt: Date
     let durationSeconds: TimeInterval
     let fileSizeBytes: Int64
+    var exportedMP4Path: String? = nil
+    var exportedMP4CreatedAt: Date? = nil
+    var exportedMP4Note: String? = nil
 
     var localFileURL: URL? {
         let url = URL(fileURLWithPath: localFilePath)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    /// Existing metadata always decodes; a missing MP4 on disk is treated as not exported.
+    var exportedMP4URL: URL? {
+        guard let exportedMP4Path else { return nil }
+        let url = URL(fileURLWithPath: exportedMP4Path)
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 }
@@ -271,7 +281,8 @@ final class DownloadManager: NSObject {
         saveDownloads()
     }
 
-    func registerRecording(fileURL: URL, title: String, channelName: String, durationSeconds: TimeInterval) {
+    @discardableResult
+    func registerRecording(fileURL: URL, title: String, channelName: String, durationSeconds: TimeInterval) -> RecordingEntry {
         let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path)
         let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
         let entry = RecordingEntry(
@@ -284,10 +295,99 @@ final class DownloadManager: NSObject {
         )
         recordings.insert(entry, at: 0)
         saveRecordings()
+        return entry
+    }
+
+    func recording(withID id: UUID) -> RecordingEntry? {
+        recordings.first(where: { $0.id == id })
+    }
+
+    func markRecordingExported(id: UUID, mp4URL: URL, note: String?) {
+        guard let idx = recordings.firstIndex(where: { $0.id == id }) else { return }
+        recordings[idx].exportedMP4Path = mp4URL.path
+        recordings[idx].exportedMP4CreatedAt = Date()
+        recordings[idx].exportedMP4Note = note
+        saveRecordings()
+    }
+
+    func deleteRecordingSourceFile(id: UUID) {
+        guard let idx = recordings.firstIndex(where: { $0.id == id }) else { return }
+        let path = recordings[idx].localFilePath
+        let mp4Path = recordings[idx].exportedMP4Path
+        if path != mp4Path {
+            try? FileManager.default.removeItem(atPath: path)
+        }
+    }
+
+    func suggestedMP4URL(for recording: RecordingEntry) -> URL {
+        let sourceURL = URL(fileURLWithPath: recording.localFilePath)
+        let directory = sourceURL.deletingLastPathComponent()
+        let baseName = Self.mp4BaseName(
+            channelName: recording.channelName,
+            title: recording.title,
+            createdAt: recording.createdAt
+        )
+        var candidate = directory.appendingPathComponent("\(baseName).mp4")
+        var suffix = 2
+        while FileManager.default.fileExists(atPath: candidate.path) {
+            candidate = directory.appendingPathComponent("\(baseName) (\(suffix)).mp4")
+            suffix += 1
+        }
+        return candidate
+    }
+
+    static func mp4BaseName(channelName: String, title: String, createdAt: Date) -> String {
+        let channel = channelName.trimmingCharacters(in: .whitespacesAndNewlines)
+        var titlePart = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !channel.isEmpty {
+            for separator in ["\(channel) · ", "\(channel) - ", "\(channel): ", channel] {
+                if titlePart.hasPrefix(separator) {
+                    titlePart = String(titlePart.dropFirst(separator.count))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    break
+                }
+            }
+        }
+        let dateFormatter = DateFormatter()
+        dateFormatter.locale = Locale(identifier: "en_US_POSIX")
+        dateFormatter.dateFormat = "yyyy-MM-dd HH.mm.ss"
+        let datePart = dateFormatter.string(from: createdAt)
+
+        let raw: String
+        if channel.isEmpty {
+            raw = titlePart.isEmpty ? "Recording - \(datePart)" : titlePart
+        } else if titlePart.isEmpty {
+            raw = "\(channel) - \(datePart)"
+        } else {
+            raw = "\(channel) - \(titlePart)"
+        }
+        return sanitizeFileName(raw)
+    }
+
+    private static func sanitizeFileName(_ raw: String) -> String {
+        let forbidden = CharacterSet(charactersIn: "/:\\?*\"<>|")
+            .union(.newlines)
+            .union(.controlCharacters)
+        let scalars = raw.unicodeScalars.map { scalar -> Character in
+            forbidden.contains(scalar) ? "-" : Character(String(scalar))
+        }
+        var result = String(scalars)
+            .replacingOccurrences(of: "  ", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        while result.hasPrefix(".") {
+            result.removeFirst()
+        }
+        if result.count > 180 {
+            result = String(result.prefix(180)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return result.isEmpty ? "Recording" : result
     }
 
     func deleteRecording(id: UUID) {
         if let rec = recordings.first(where: { $0.id == id }) {
+            if let mp4Path = rec.exportedMP4Path, mp4Path != rec.localFilePath {
+                try? FileManager.default.removeItem(atPath: mp4Path)
+            }
             try? FileManager.default.removeItem(atPath: rec.localFilePath)
         }
         recordings.removeAll { $0.id == id }

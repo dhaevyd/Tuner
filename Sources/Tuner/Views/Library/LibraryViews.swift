@@ -621,16 +621,31 @@ struct DownloadsView: View {
     }
 
     private func recordingRow(_ rec: RecordingEntry) -> some View {
-        HStack(spacing: 12) {
+        let exportState = state.recordingExportManager.state(for: rec.id)
+        let mp4URL = rec.exportedMP4URL
+        let originalURL = rec.localFileURL
+        let isExporting = exportProgress(exportState) != nil
+
+        return HStack(spacing: 12) {
             Image(systemName: "record.circle.fill")
                 .font(.title2)
                 .foregroundStyle(.red)
                 .frame(width: 40)
 
             VStack(alignment: .leading, spacing: 3) {
-                Text(rec.title)
-                    .font(.callout.weight(.medium))
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(rec.title)
+                        .font(.callout.weight(.medium))
+                        .lineLimit(1)
+                    if mp4URL != nil {
+                        Text("MP4")
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.accentColor.opacity(0.22), in: RoundedRectangle(cornerRadius: 4))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                }
                 HStack(spacing: 8) {
                     Text(rec.channelName)
                         .font(.caption)
@@ -642,33 +657,171 @@ struct DownloadsView: View {
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
+                exportStatusView(exportState, note: mp4URL != nil ? rec.exportedMP4Note : nil)
             }
 
             Spacer()
 
-            Button {
-                state.playLocalRecording(rec)
-            } label: {
-                Label("Play", systemImage: "play.fill")
-            }
-            .buttonStyle(.borderedProminent)
+            if let progress = exportProgress(exportState) {
+                ProgressView(value: progress)
+                    .frame(width: 120)
+                Text("\(Int((progress * 100).rounded()))%")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(width: 36, alignment: .trailing)
+                Button("Cancel") {
+                    state.cancelRecordingExport(id: rec.id)
+                }
+                .buttonStyle(.bordered)
+            } else if case .queued = exportState {
+                Text("Queued…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Button("Cancel") {
+                    state.cancelRecordingExport(id: rec.id)
+                }
+                .buttonStyle(.bordered)
+            } else {
+                if mp4URL != nil {
+                    Button {
+                        state.playRecordingMP4(rec)
+                    } label: {
+                        Label("Play MP4", systemImage: "play.rectangle.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
 
-            Button {
-                state.downloadManager.revealInFinder(path: rec.localFilePath)
-            } label: {
-                Image(systemName: "folder")
+                    Button {
+                        state.downloadManager.revealInFinder(path: mp4URL?.path ?? "")
+                    } label: {
+                        Label("Show MP4 in Finder", systemImage: "folder")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(mp4URL == nil)
+
+                    if originalURL != nil {
+                        Button {
+                            state.playLocalRecording(rec)
+                        } label: {
+                            Label("Play TS", systemImage: "play.fill")
+                        }
+                        .buttonStyle(.bordered)
+                        .help("Play original recording")
+                    }
+                } else if originalURL != nil {
+                    Button {
+                        state.playLocalRecording(rec)
+                    } label: {
+                        Label("Play", systemImage: "play.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+
+                    Button {
+                        state.exportRecording(rec)
+                    } label: {
+                        Label("Export as MP4", systemImage: "film")
+                    }
+                    .buttonStyle(.bordered)
+                }
+
+                if let url = originalURL {
+                    Button {
+                        state.downloadManager.revealInFinder(path: url.path)
+                    } label: {
+                        Image(systemName: "folder")
+                    }
+                    .buttonStyle(.bordered)
+                    .help("Reveal original in Finder")
+                }
             }
-            .buttonStyle(.bordered)
-            .help("Reveal in Finder")
 
             Button(role: .destructive) {
-                state.downloadManager.deleteRecording(id: rec.id)
+                state.deleteRecording(id: rec.id)
             } label: {
                 Image(systemName: "trash")
             }
             .buttonStyle(.borderless)
         }
         .padding(.vertical, 4)
+        .contextMenu {
+            if mp4URL != nil {
+                Button {
+                    state.playRecordingMP4(rec)
+                } label: {
+                    Label("Play MP4", systemImage: "play.rectangle.fill")
+                }
+                Button {
+                    if let mp4URL {
+                        state.downloadManager.revealInFinder(path: mp4URL.path)
+                    }
+                } label: {
+                    Label("Show MP4 in Finder", systemImage: "folder")
+                }
+                Button {
+                    state.exportRecording(rec, again: true)
+                } label: {
+                    Label("Export Again", systemImage: "arrow.clockwise")
+                }
+                .disabled(originalURL == nil || isExporting)
+            } else if originalURL != nil {
+                Button {
+                    state.exportRecording(rec)
+                } label: {
+                    Label("Export as MP4", systemImage: "film")
+                }
+                .disabled(isExporting)
+            }
+
+            if originalURL != nil {
+                Button {
+                    state.playLocalRecording(rec)
+                } label: {
+                    Label("Play Recording", systemImage: "play.fill")
+                }
+                Button {
+                    state.downloadManager.revealInFinder(path: rec.localFilePath)
+                } label: {
+                    Label("Reveal Original in Finder", systemImage: "folder")
+                }
+            }
+
+            if exportState != nil {
+                Button {
+                    state.cancelRecordingExport(id: rec.id)
+                } label: {
+                    Label("Cancel Export", systemImage: "xmark.circle")
+                }
+            }
+
+            Divider()
+
+            Button(role: .destructive) {
+                state.deleteRecording(id: rec.id)
+            } label: {
+                Label("Delete Recording", systemImage: "trash")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func exportStatusView(_ exportState: RecordingExportState?, note: String?) -> some View {
+        if case .failed(let reason) = exportState {
+            Text("MP4 export failed: \(reason)")
+                .font(.caption)
+                .foregroundStyle(.red)
+                .lineLimit(2)
+        } else if note != nil {
+            Text(note ?? "")
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .lineLimit(2)
+        }
+    }
+
+    private func exportProgress(_ state: RecordingExportState?) -> Double? {
+        if case .exporting(let progress) = state {
+            return progress
+        }
+        return nil
     }
 
     private func sizeProgressText(_ entry: DownloadEntry) -> String {
