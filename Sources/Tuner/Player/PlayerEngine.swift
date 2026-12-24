@@ -299,7 +299,13 @@ final class PlayerEngine {
     // Video surface ownership / parking / output verification
     @ObservationIgnored weak var mainWindow: NSWindow? {
         didSet {
-            if mainWindow != nil {
+            guard oldValue !== mainWindow else { return }
+            if let main = mainWindow {
+                if main.isVisible,
+                   let content = main.contentView,
+                   fallbackParkingWindow?.isVisible == true {
+                    addParkingView(to: content)
+                }
                 reattachActiveVideoView(reason: "main window available")
             }
         }
@@ -1706,6 +1712,10 @@ final class PlayerEngine {
     }
 
     private func failStartupBudget(item: PlayableItem) {
+        let elapsedSeconds = max(
+            1,
+            Int(round(Date().timeIntervalSince(startupBudgetStartedAt ?? Date().addingTimeInterval(-60))))
+        )
         noteRememberedShapeFailureIfNeeded()
         reconnectTask?.cancel()
         watchdogTask?.cancel()
@@ -1715,9 +1725,9 @@ final class PlayerEngine {
         isReconnecting = false
         stopBothEngines()
         statusMessage = nil
-        let message = "Timed out after 60 seconds — the server never started the stream."
+        let message = "Timed out after \(elapsedSeconds) seconds — the server never started the stream."
         status = .failed(message)
-        PlaybackLog.shared.log("final failure reason=startup budget item=\(item.id)")
+        PlaybackLog.shared.log("final failure reason=startup budget elapsed=\(elapsedSeconds)s item=\(item.id)")
         let primaryURL = urlCandidates.first ?? item.streamURL
         runFailureProbe(for: item, url: primaryURL, userAgent: uaCandidates.first ?? nil)
     }
@@ -2288,7 +2298,6 @@ final class PlayerEngine {
     private func handleAVStall(item: PlayableItem) {
         guard activeBackend == .avPlayer, currentItem?.id == item.id else { return }
         guard didPlayCurrentAttempt, status != .paused, status != .ended else { return }
-        guard Date() >= videoOutputRecoveryUntil else { return }
         guard isNetworkAvailable || item.streamURL.isFileURL else {
             enterWaitingForNetwork()
             return
@@ -2304,8 +2313,9 @@ final class PlayerEngine {
                       self.currentItem?.id == item.id, self.avStallDetected,
                       self.status == .buffering else { return }
                 if self.player.timeControlStatus == .playing { return }
-                let idle = Date().timeIntervalSince(self.lastAttemptProgressDate)
-                guard idle >= 15.0 else { continue }
+                let now = Date()
+                let idle = now.timeIntervalSince(self.lastAttemptProgressDate)
+                guard now >= self.videoOutputRecoveryUntil, idle >= 15.0 else { continue }
                 self.avStallDetected = false
                 if !self.attemptReconnect(for: item, reason: "Stream interrupted — reconnecting…") {
                     self.failPlayback(message: "Playback stopped unexpectedly.", item: item)
@@ -2564,14 +2574,17 @@ final class PlayerEngine {
         }
         rememberedShape = remembered
         urlCandidates = StreamShapeClassifier.orderedCandidates(urlCandidates, preferredShape: remembered.shape)
-        uaCandidates = StreamShapeClassifier.orderedUserAgents(
-            uaCandidates,
-            preferred: remembered.userAgent,
-            explicitCustomUserAgent: item.userAgent
-        )
+        if remembered.hasRememberedUserAgent {
+            uaCandidates = StreamShapeClassifier.orderedUserAgents(
+                uaCandidates,
+                preferred: remembered.userAgent,
+                explicitCustomUserAgent: item.userAgent
+            )
+        }
+        let uaLog = remembered.hasRememberedUserAgent ? Self.userAgentLogLabel(remembered.userAgent) : "default"
         PlaybackLog.shared.log(
             "using remembered stream shape \(remembered.shape.label) "
-            + "ua=\(Self.userAgentLogLabel(remembered.userAgent)) kind=\(item.isLive ? "live" : "vod") "
+            + "ua=\(uaLog) kind=\(item.isLive ? "live" : "vod") "
             + "failures=\(remembered.consecutiveFailures)"
         )
     }

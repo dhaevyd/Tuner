@@ -110,10 +110,7 @@ enum RecordingMP4Validator {
         let allowedShortfall = max(10.0, expected * 0.15)
         let allowedExcess = max(3.0, expected * 0.05)
         if actual < expected {
-            var minimumAllowed = expected - allowedShortfall
-            if expected < 10.0 {
-                minimumAllowed = max(minimumAllowed, expected * 0.5)
-            }
+            let minimumAllowed = max(expected - allowedShortfall, expected * 0.5)
             guard actual >= minimumAllowed else {
                 throw RecordingExportError.validationFailed(
                     "duration \(String(format: "%.1f", actual))s differs from source "

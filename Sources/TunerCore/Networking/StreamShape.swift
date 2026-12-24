@@ -20,12 +20,34 @@ public struct StreamShape: Codable, Hashable, Sendable {
 public struct RememberedStreamShape: Codable, Hashable, Sendable {
     public var shape: StreamShape
     public var userAgent: String?
+    public var hasRememberedUserAgent: Bool
     public var consecutiveFailures: Int
 
-    public init(shape: StreamShape, userAgent: String?, consecutiveFailures: Int = 0) {
+    public init(
+        shape: StreamShape,
+        userAgent: String?,
+        hasRememberedUserAgent: Bool = true,
+        consecutiveFailures: Int = 0
+    ) {
         self.shape = shape
         self.userAgent = userAgent
+        self.hasRememberedUserAgent = hasRememberedUserAgent
         self.consecutiveFailures = consecutiveFailures
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case shape
+        case userAgent
+        case hasRememberedUserAgent
+        case consecutiveFailures
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        shape = try container.decode(StreamShape.self, forKey: .shape)
+        userAgent = try container.decodeIfPresent(String.self, forKey: .userAgent)
+        hasRememberedUserAgent = try container.decodeIfPresent(Bool.self, forKey: .hasRememberedUserAgent) ?? true
+        consecutiveFailures = try container.decodeIfPresent(Int.self, forKey: .consecutiveFailures) ?? 0
     }
 }
 

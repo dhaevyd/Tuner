@@ -238,6 +238,8 @@ private enum MP4ExportFileSupport {
         let fm = FileManager.default
         let destinationDirectory = destinationURL.deletingLastPathComponent()
         let siblingTempURL = destinationDirectory.appendingPathComponent(".tuner-export-\(UUID().uuidString).tmp")
+        ExportStagingRegistry.shared.register(siblingTempURL)
+        defer { ExportStagingRegistry.shared.unregister(siblingTempURL) }
         do {
             try fm.createDirectory(at: destinationDirectory, withIntermediateDirectories: true)
             if sameVolume(stagingURL, destinationDirectory) {

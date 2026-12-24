@@ -2617,13 +2617,15 @@ final class AppState {
         for accountID in Array(streamShapeMemory.keys) {
             guard var memory = streamShapeMemory[accountID] else { continue }
             var accountChanged = false
-            if var live = memory.live, live.userAgent != nil {
+            if var live = memory.live, live.hasRememberedUserAgent {
                 live.userAgent = nil
+                live.hasRememberedUserAgent = false
                 memory.live = live
                 accountChanged = true
             }
-            if var vod = memory.vod, vod.userAgent != nil {
+            if var vod = memory.vod, vod.hasRememberedUserAgent {
                 vod.userAgent = nil
+                vod.hasRememberedUserAgent = false
                 memory.vod = vod
                 accountChanged = true
             }
