@@ -4,44 +4,58 @@ import SwiftUI
 import TunerCore
 import VLCKit
 
-struct VLCVideoHostView: NSViewRepresentable {
-    let vlcPlayer: VLCMediaPlayer
+struct SharedVideoSurfaceView: NSViewRepresentable {
+    let engine: PlayerEngine
+    let activeBackend: PlaybackBackend
     let aspectRatio: AspectRatioMode
+    let isOwner: Bool
 
-    func makeNSView(context: Context) -> VLCVideoView {
-        let view = VLCVideoView()
-        view.backColor = .black
-        view.fillScreen = (aspectRatio == .fill)
-        vlcPlayer.drawable = view
-        vlcPlayer.videoFitMode = aspectRatio.vlcFitMode
+    func makeNSView(context: Context) -> VideoSlotNSView {
+        let view = VideoSlotNSView()
+        if isOwner {
+            engine.attachVideoSurface(to: view)
+        }
         return view
     }
 
-    func updateNSView(_ nsView: VLCVideoView, context: Context) {
-        if (vlcPlayer.drawable as? VLCVideoView) !== nsView {
-            vlcPlayer.drawable = nsView
+    func updateNSView(_ nsView: VideoSlotNSView, context: Context) {
+        if isOwner {
+            engine.attachVideoSurface(to: nsView)
+        } else {
+            engine.detachVideoSurface(from: nsView)
         }
-        nsView.fillScreen = (aspectRatio == .fill)
-        vlcPlayer.videoFitMode = aspectRatio.vlcFitMode
+    }
+
+    static func dismantleNSView(_ nsView: VideoSlotNSView, coordinator: ()) {
+        // Don't stop playback when a SwiftUI view unmounts; only detach if still inside this slot.
+        for sub in nsView.subviews {
+            sub.removeFromSuperview()
+        }
     }
 }
 
-struct AVPlayerLayerView: NSViewRepresentable {
-    let player: AVPlayer
-    let videoGravity: AVLayerVideoGravity
-
-    func makeNSView(context: Context) -> PlayerContainerNSView {
-        let view = PlayerContainerNSView()
-        view.playerLayer.player = player
-        view.playerLayer.videoGravity = videoGravity
-        return view
+final class VideoSlotNSView: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.black.cgColor
     }
 
-    func updateNSView(_ nsView: PlayerContainerNSView, context: Context) {
-        if nsView.playerLayer.player !== player {
-            nsView.playerLayer.player = player
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for subview in subviews {
+            if subview.frame != bounds {
+                subview.frame = bounds
+            }
+            subview.needsDisplay = true
         }
-        nsView.playerLayer.videoGravity = videoGravity
+        CATransaction.commit()
     }
 }
 
@@ -73,39 +87,189 @@ final class PlayerContainerNSView: NSView {
 struct PlayerStageView: View {
     @Environment(AppState.self) private var state
     let isCompact: Bool
+    var surface: PlayerSurface = .inline
 
-    @State private var isHovering = false
+    @State private var lastHoverLocation: CGPoint?
     @State private var showControls = true
+    @State private var centerControlsHovered = false
     @State private var hideTask: Task<Void, Never>?
+    @State private var pendingSingleTapTask: Task<Void, Never>?
+    @State private var tapFeedbackIcon: String?
+    @State private var tapFeedbackTask: Task<Void, Never>?
+    @State private var osdMessage: (icon: String, text: String)?
+    @State private var osdTask: Task<Void, Never>?
+    @State private var dismissedUpNextForEpisodeID: String?
     @State private var showStats = false
+    @State private var showRecordPopover = false
+    @State private var isScrubbing = false
+    @State private var scrubTime: TimeInterval = 0
 
     private var engine: PlayerEngine { state.playerEngine }
+    private var isSurfaceOwner: Bool {
+        state.activePlayerSurface == surface
+    }
+    private var shouldDisplayHUD: Bool {
+        showControls || isFailed || showStats || showRecordPopover || isScrubbing || !engine.isPlaying
+    }
 
     var body: some View {
         ZStack {
             Color.black
 
             if let item = engine.currentItem {
-                Group {
-                    if engine.activeBackend == .vlc {
-                        VLCVideoHostView(vlcPlayer: engine.vlcPlayer, aspectRatio: engine.aspectRatio)
-                    } else {
-                        AVPlayerLayerView(player: engine.player, videoGravity: engine.aspectRatio.videoGravity)
+                SharedVideoSurfaceView(
+                    engine: engine,
+                    activeBackend: engine.activeBackend,
+                    aspectRatio: engine.aspectRatio,
+                    isOwner: isSurfaceOwner
+                )
+
+                // Dedicated tap overlay so VLCKit's NSView subviews never swallow single/double clicks.
+                if isSurfaceOwner && !isFailed {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture(count: 2) {
+                            pendingSingleTapTask?.cancel()
+                            pendingSingleTapTask = nil
+                            if surface == .docked || surface == .miniPlayer {
+                                state.returnToPlayingSection()
+                            } else {
+                                toggleFullscreen()
+                            }
+                        }
+                        .onTapGesture(count: 1) {
+                            handleSingleTapOnVideo()
+                        }
+                }
+
+                // Larger VOD transport controls stay centered for quick access,
+                // while the compact controls remain available in the HUD.
+                if isSurfaceOwner && !item.isLive && !isCompact && !isFailed {
+                    HStack(spacing: 24) {
+                        Button {
+                            engine.skip(by: -10)
+                            revealControls()
+                        } label: {
+                            Image(systemName: "gobackward.10")
+                                .font(.system(size: 26, weight: .semibold))
+                                .frame(width: 64, height: 64)
+                        }
+                        .disabled(!engine.isSeekable)
+                        .opacity(engine.isSeekable ? 1 : 0.4)
+                        .help("Back 10 seconds")
+
+                        Button {
+                            engine.togglePlayPause()
+                            revealControls()
+                        } label: {
+                            Image(systemName: engine.isPlaying ? "pause.fill" : "play.fill")
+                                .font(.system(size: 32, weight: .semibold))
+                                .frame(width: 76, height: 76)
+                        }
+                        .help("Play / Pause (Space)")
+
+                        Button {
+                            engine.skip(by: 10)
+                            revealControls()
+                        } label: {
+                            Image(systemName: "goforward.10")
+                                .font(.system(size: 26, weight: .semibold))
+                                .frame(width: 64, height: 64)
+                        }
+                        .disabled(!engine.isSeekable)
+                        .opacity(engine.isSeekable ? 1 : 0.4)
+                        .help("Forward 10 seconds")
                     }
-                }
-                .contentShape(Rectangle())
-                .onTapGesture(count: 2) {
-                    toggleFullscreen()
-                }
-                .onTapGesture(count: 1) {
-                    revealControls()
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 22)
+                    .padding(.vertical, 16)
+                    .background(.black.opacity(0.58), in: Capsule())
+                    .overlay(Capsule().strokeBorder(.white.opacity(0.2), lineWidth: 1))
+                    .shadow(color: .black.opacity(0.35), radius: 18, y: 6)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .allowsHitTesting(false)
+                    .overlay {
+                        Rectangle()
+                            .fill(.clear)
+                            .contentShape(Rectangle())
+                            .onHover { isHovering in
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    centerControlsHovered = isHovering
+                                }
+                            }
+                            .allowsHitTesting(true)
+                    }
+                    .opacity(centerControlsHovered ? 1 : 0)
+                    .allowsHitTesting(centerControlsHovered)
+                    .animation(.easeInOut(duration: 0.18), value: centerControlsHovered)
                 }
 
-                statusOverlay(for: item)
+                if let feedbackIcon = tapFeedbackIcon {
+                    Image(systemName: feedbackIcon)
+                        .font(.system(size: isCompact ? 22 : 30, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: isCompact ? 50 : 68, height: isCompact ? 50 : 68)
+                        .background(.black.opacity(0.55), in: Circle())
+                        .overlay(Circle().strokeBorder(.white.opacity(0.18), lineWidth: 1))
+                        .allowsHitTesting(false)
+                        .transition(.scale(scale: 0.8).combined(with: .opacity))
+                }
 
-                if showControls || isHovering || isFailed {
-                    hudOverlay(for: item)
-                        .transition(.opacity.animation(.easeInOut(duration: 0.2)))
+                if let osd = osdMessage {
+                    VStack {
+                        HStack(spacing: 8) {
+                            Image(systemName: osd.icon)
+                                .font(.system(size: 13, weight: .semibold))
+                            Text(osd.text)
+                                .font(.system(size: 13, weight: .semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(.black.opacity(0.72), in: Capsule())
+                        .overlay(Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 1))
+                        .padding(.top, 56)
+                        Spacer()
+                    }
+                    .allowsHitTesting(false)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+
+                if !isCompact,
+                   let nextEp = upcomingNextEpisode(for: item) {
+                    VStack {
+                        Spacer()
+                        HStack {
+                            Spacer()
+                            upNextCard(episode: nextEp, remaining: max(0, engine.duration - engine.currentTime))
+                                .padding(.trailing, 18)
+                                .padding(.bottom, shouldDisplayHUD ? 86 : 22)
+                        }
+                    }
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                }
+
+                if !isSurfaceOwner && surface == .inline && state.isMiniPlayerPresented {
+                    VStack(spacing: 12) {
+                        Image(systemName: "pip.fill")
+                            .font(.system(size: 36, weight: .light))
+                            .foregroundStyle(.secondary)
+                        Text("Playing in Picture-in-Picture")
+                            .font(.headline)
+                            .foregroundStyle(.secondary)
+                        Button("Return to Window") {
+                            state.toggleMiniPlayer()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                } else {
+                    statusOverlay(for: item)
+
+                    if shouldDisplayHUD {
+                        hudOverlay(for: item)
+                            .transition(.opacity.animation(.easeInOut(duration: 0.2)))
+                    }
                 }
             } else {
                 VStack(spacing: 12) {
@@ -120,15 +284,54 @@ struct PlayerStageView: View {
         }
         .onContinuousHover { phase in
             switch phase {
-            case .active:
-                isHovering = true
-                revealControls()
+            case .active(let location):
+                let movedEnough: Bool
+                if let previous = lastHoverLocation {
+                    let dx = location.x - previous.x
+                    let dy = location.y - previous.y
+                    movedEnough = (dx * dx + dy * dy) > 6.25
+                } else {
+                    movedEnough = true
+                }
+                if movedEnough {
+                    lastHoverLocation = location
+                    revealControls()
+                }
             case .ended:
-                isHovering = false
+                lastHoverLocation = nil
+                scheduleHide(delaySeconds: 1.0)
+            }
+        }
+        .onAppear {
+            revealControls()
+            engine.onOSDMessage = { icon, text in
+                showOSD(icon: icon, text: text)
+            }
+        }
+        .onDisappear {
+            hideTask?.cancel()
+            pendingSingleTapTask?.cancel()
+            tapFeedbackTask?.cancel()
+            osdTask?.cancel()
+        }
+        .onChange(of: engine.status) { _, newStatus in
+            if newStatus == .playing {
+                scheduleHide()
+            } else {
+                hideTask?.cancel()
+                showControls = true
+            }
+        }
+        .onChange(of: showStats) { _, presented in
+            if !presented && engine.isPlaying {
                 scheduleHide()
             }
         }
-        .onAppear { revealControls() }
+        .onChange(of: isScrubbing) { _, scrubbing in
+            if !scrubbing && engine.isPlaying {
+                scheduleHide()
+            }
+        }
     }
 
     private var isFailed: Bool {
@@ -227,6 +430,17 @@ struct PlayerStageView: View {
         VStack(spacing: 0) {
             // Top bar
             HStack(spacing: 10) {
+                if surface != .miniPlayer && surface != .docked {
+                    Button {
+                        handleBackAction(for: item)
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 13, weight: .semibold))
+                    }
+                    .buttonStyle(HUDIconButtonStyle())
+                    .help(backButtonHelp(for: item))
+                }
+
                 if item.isLive {
                     HStack(spacing: 5) {
                         Circle()
@@ -239,6 +453,25 @@ struct PlayerStageView: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
                     .background(.black.opacity(0.55), in: Capsule())
+
+                    if engine.isRecording {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(.red)
+                                .frame(width: 7, height: 7)
+                            if let limit = engine.recordingLimitSeconds {
+                                Text("REC \(formatTime(engine.recordingElapsedSeconds)) / \(formatTime(limit))")
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            } else {
+                                Text("REC \(formatTime(engine.recordingElapsedSeconds))")
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            }
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(.red.opacity(0.75), in: Capsule())
+                    }
                 } else if item.kind == .catchup {
                     Label("CATCH-UP", systemImage: "clock.arrow.circlepath")
                         .font(.system(size: 10, weight: .bold))
@@ -249,10 +482,23 @@ struct PlayerStageView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(item.title)
-                        .font(.system(size: isCompact ? 12 : 14, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        Text(item.title)
+                            .font(.system(size: isCompact ? 12 : 14, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                        if !isCompact, let badge = engine.resolutionBadge {
+                            Text(badge)
+                                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                .foregroundStyle(badge == "4K" ? .black : .white)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(
+                                    badge == "4K" ? Color.yellow : Color.white.opacity(0.18),
+                                    in: RoundedRectangle(cornerRadius: 4)
+                                )
+                        }
+                    }
                     if let subtitle = liveOrItemSubtitle(for: item) {
                         Text(subtitle)
                             .font(.system(size: 11))
@@ -264,6 +510,25 @@ struct PlayerStageView: View {
                 Spacer()
 
                 if !isCompact {
+                    if item.isLive {
+                        Button {
+                            if engine.isRecording {
+                                engine.stopRecording()
+                            } else {
+                                showRecordPopover.toggle()
+                            }
+                        } label: {
+                            Image(systemName: engine.isRecording ? "stop.circle.fill" : "record.circle")
+                                .font(.system(size: 14))
+                                .foregroundStyle(engine.isRecording ? .red : .white)
+                        }
+                        .buttonStyle(HUDIconButtonStyle())
+                        .help(engine.isRecording ? "Stop Recording" : "Record Live TV")
+                        .popover(isPresented: $showRecordPopover, arrowEdge: .bottom) {
+                            recordLimitPopover(for: item)
+                        }
+                    }
+
                     Button {
                         showStats.toggle()
                     } label: {
@@ -286,24 +551,44 @@ struct PlayerStageView: View {
                     .help("Open in External Player (IINA / VLC / mpv)")
                 }
 
-                Button {
-                    state.toggleMiniPlayer()
-                } label: {
-                    Image(systemName: state.isMiniPlayerPresented ? "rectangle.inset.filled.and.person.filled" : "pip.enter")
-                        .font(.system(size: 14))
-                }
-                .buttonStyle(HUDIconButtonStyle())
-                .help("Floating Mini-Player (⌘P)")
-
-                if !isCompact {
+                if surface == .docked || surface == .miniPlayer {
                     Button {
-                        toggleFullscreen()
+                        state.returnToPlayingSection()
                     } label: {
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
-                            .font(.system(size: 13))
+                            .font(.system(size: 12))
                     }
                     .buttonStyle(HUDIconButtonStyle())
-                    .help("Toggle Fullscreen (F)")
+                    .help("Return to App")
+
+                    Button {
+                        state.stopPlayback()
+                    } label: {
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: 11))
+                    }
+                    .buttonStyle(HUDIconButtonStyle())
+                    .help("Stop Playback")
+                } else {
+                    Button {
+                        state.toggleMiniPlayer()
+                    } label: {
+                        Image(systemName: state.isMiniPlayerPresented ? "pip.exit" : "pip.enter")
+                            .font(.system(size: 14))
+                    }
+                    .buttonStyle(HUDIconButtonStyle())
+                    .help(state.isMiniPlayerPresented ? "Close Picture-in-Picture (⌘P)" : "Picture-in-Picture (⌘P)")
+
+                    if !isCompact {
+                        Button {
+                            toggleFullscreen()
+                        } label: {
+                            Image(systemName: state.isPlayerFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                                .font(.system(size: 13))
+                        }
+                        .buttonStyle(HUDIconButtonStyle())
+                        .help(state.isPlayerFullscreen ? "Exit Fullscreen (F / Esc)" : "Video Fullscreen (F)")
+                    }
                 }
             }
             .padding(.horizontal, 14)
@@ -323,20 +608,36 @@ struct PlayerStageView: View {
             VStack(spacing: 8) {
                 if engine.isSeekable && engine.duration > 0 {
                     HStack(spacing: 8) {
-                        Text(formatTime(engine.currentTime))
+                        Text(formatTime(isScrubbing ? scrubTime : engine.currentTime))
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(.white.opacity(0.85))
+                            .frame(minWidth: 42, alignment: .trailing)
                         Slider(
                             value: Binding(
-                                get: { engine.currentTime },
-                                set: { engine.seek(to: $0) }
+                                get: { isScrubbing ? scrubTime : min(engine.duration, max(0, engine.currentTime)) },
+                                set: { newVal in
+                                    scrubTime = newVal
+                                    if !isScrubbing {
+                                        engine.seek(to: newVal)
+                                    }
+                                }
                             ),
-                            in: 0...max(1, engine.duration)
+                            in: 0...max(1, engine.duration),
+                            onEditingChanged: { editing in
+                                if editing {
+                                    scrubTime = engine.currentTime
+                                    isScrubbing = true
+                                } else {
+                                    engine.seek(to: scrubTime)
+                                    isScrubbing = false
+                                }
+                            }
                         )
                         .tint(.accentColor)
                         Text(formatTime(engine.duration))
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(.white.opacity(0.85))
+                            .frame(minWidth: 42, alignment: .leading)
                     }
                 }
 
@@ -350,6 +651,18 @@ struct PlayerStageView: View {
                         }
                         .buttonStyle(HUDIconButtonStyle())
                         .help("Previous Channel (↑)")
+                    } else if item.kind == .series && !isCompact {
+                        let prevEp = state.previousEpisodeForCurrentPlayback()
+                        Button {
+                            if let prevEp { state.playNextEpisode(prevEp) }
+                        } label: {
+                            Image(systemName: "backward.end.fill")
+                                .font(.system(size: 13))
+                        }
+                        .buttonStyle(HUDIconButtonStyle())
+                        .disabled(prevEp == nil)
+                        .opacity(prevEp == nil ? 0.35 : 1.0)
+                        .help(prevEp.map { "Previous Episode: \($0.codeLabel)" } ?? "No Previous Episode")
                     }
 
                     Button {
@@ -361,6 +674,15 @@ struct PlayerStageView: View {
                     .buttonStyle(HUDIconButtonStyle())
                     .help("Play / Pause (Space)")
 
+                    Button {
+                        state.stopPlayback()
+                    } label: {
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: 12))
+                    }
+                    .buttonStyle(HUDIconButtonStyle())
+                    .help("Stop Playback")
+
                     if item.isLive && !isCompact {
                         Button {
                             state.stepLiveChannel(by: 1)
@@ -370,6 +692,29 @@ struct PlayerStageView: View {
                         }
                         .buttonStyle(HUDIconButtonStyle())
                         .help("Next Channel (↓)")
+                    } else if item.kind == .series && !isCompact {
+                        let nextEp = state.nextEpisodeForCurrentPlayback()
+                        Button {
+                            if let nextEp { state.playNextEpisode(nextEp) }
+                        } label: {
+                            Image(systemName: "forward.end.fill")
+                                .font(.system(size: 13))
+                        }
+                        .buttonStyle(HUDIconButtonStyle())
+                        .disabled(nextEp == nil)
+                        .opacity(nextEp == nil ? 0.35 : 1.0)
+                        .help(nextEp.map { "Next Episode: \($0.codeLabel)" } ?? "No Next Episode")
+
+                        if engine.isSeekable {
+                            Button { engine.skip(by: -10) } label: {
+                                Image(systemName: "gobackward.10").font(.system(size: 14))
+                            }
+                            .buttonStyle(HUDIconButtonStyle())
+                            Button { engine.skip(by: 10) } label: {
+                                Image(systemName: "goforward.10").font(.system(size: 14))
+                            }
+                            .buttonStyle(HUDIconButtonStyle())
+                        }
                     } else if engine.isSeekable && !isCompact {
                         Button { engine.skip(by: -10) } label: {
                             Image(systemName: "gobackward.10").font(.system(size: 14))
@@ -464,6 +809,33 @@ struct PlayerStageView: View {
                             .help("Subtitles")
                         }
 
+                        if !item.isLive {
+                            Menu {
+                                ForEach([Float(0.5), 0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { rate in
+                                    Button {
+                                        engine.setPlaybackRate(rate)
+                                    } label: {
+                                        let label = rate == 1.0 ? "Normal (1×)" : "\(String(format: "%.2g", rate))×"
+                                        if abs(engine.playbackRate - rate) < 0.01 {
+                                            Label(label, systemImage: "checkmark")
+                                        } else {
+                                            Text(label)
+                                        }
+                                    }
+                                }
+                            } label: {
+                                Text(engine.playbackRate == 1.0 ? "1×" : "\(String(format: "%.2g", engine.playbackRate))×")
+                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 5))
+                            }
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
+                            .help("Playback Speed")
+                        }
+
                         Button {
                             engine.cycleAspectRatio()
                         } label: {
@@ -490,6 +862,64 @@ struct PlayerStageView: View {
                 )
             )
         }
+    }
+
+    private func recordLimitPopover(for item: PlayableItem) -> some View {
+        let nowProgram = item.liveChannel.flatMap { state.nowNext(for: $0).now }
+        let remainingProg = nowProgram.map { max(60, $0.end.timeIntervalSinceNow) }
+
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("Record Live TV")
+                .font(.headline)
+            Text("Choose how long to record:")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Divider()
+
+            recordLimitButton(.minutes(30))
+            recordLimitButton(.minutes(60))
+            recordLimitButton(.minutes(120))
+            if let prog = nowProgram, let rem = remainingProg {
+                recordLimitButton(.entireProgramme(remainingSeconds: rem, title: prog.title))
+            } else {
+                HStack {
+                    Image(systemName: "record.circle")
+                        .foregroundStyle(.secondary.opacity(0.5))
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Entire Programme")
+                            .foregroundStyle(.secondary)
+                        Text("EPG not available")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                    Spacer()
+                }
+                .padding(.vertical, 3)
+                .disabled(true)
+            }
+            Divider()
+            recordLimitButton(.untilStopped)
+        }
+        .padding(14)
+        .frame(width: 260)
+    }
+
+    private func recordLimitButton(_ limit: RecordingLimit) -> some View {
+        Button {
+            showRecordPopover = false
+            state.startLiveRecording(limit: limit)
+        } label: {
+            HStack {
+                Image(systemName: "record.circle")
+                    .foregroundStyle(.red)
+                Text(limit.label)
+                    .lineLimit(1)
+                Spacer()
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.vertical, 3)
     }
 
     private var statsPopover: some View {
@@ -538,22 +968,156 @@ struct PlayerStageView: View {
         return item.subtitle.nilIfBlank
     }
 
+    private func handleSingleTapOnVideo() {
+        pendingSingleTapTask?.cancel()
+        pendingSingleTapTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 220_000_000)
+            guard !Task.isCancelled else { return }
+            switch engine.status {
+            case .playing, .paused, .buffering:
+                let willPause = engine.isPlaying
+                engine.togglePlayPause()
+                showTapFeedback(icon: willPause ? "pause.fill" : "play.fill")
+                revealControls()
+            default:
+                revealControls()
+            }
+        }
+    }
+
+    private func upcomingNextEpisode(for item: PlayableItem) -> VODEpisode? {
+        guard state.settings.autoPlayNextEpisode,
+              item.kind == .series,
+              dismissedUpNextForEpisodeID != item.id,
+              engine.duration > 60,
+              engine.currentTime >= engine.duration - 25 else {
+            return nil
+        }
+        return state.nextEpisodeForCurrentPlayback()
+    }
+
+    private func upNextCard(episode: VODEpisode, remaining: TimeInterval) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("UP NEXT IN \(max(1, Int(remaining.rounded())))s")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    dismissedUpNextForEpisodeID = engine.currentItem?.id
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+
+            Text("\(episode.codeLabel) · \(episode.title)")
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(.white)
+                .lineLimit(2)
+
+            HStack(spacing: 8) {
+                Button {
+                    state.playNextEpisode(episode)
+                } label: {
+                    Label("Play Next", systemImage: "play.fill")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+
+                Button("Cancel") {
+                    dismissedUpNextForEpisodeID = engine.currentItem?.id
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .padding(14)
+        .frame(width: 270)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(.white.opacity(0.18), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.55), radius: 16, y: 8)
+    }
+
+    private func showOSD(icon: String, text: String) {
+        osdTask?.cancel()
+        withAnimation(.easeOut(duration: 0.15)) {
+            osdMessage = (icon, text)
+        }
+        osdTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeIn(duration: 0.2)) {
+                osdMessage = nil
+            }
+        }
+    }
+
+    private func showTapFeedback(icon: String) {
+        tapFeedbackTask?.cancel()
+        withAnimation(.easeOut(duration: 0.14)) {
+            tapFeedbackIcon = icon
+        }
+        tapFeedbackTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 550_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeIn(duration: 0.2)) {
+                tapFeedbackIcon = nil
+            }
+        }
+    }
+
     private func revealControls() {
-        showControls = true
+        if !showControls {
+            withAnimation(.easeInOut(duration: 0.18)) {
+                showControls = true
+            }
+        }
         scheduleHide()
     }
 
-    private func scheduleHide() {
+    private func scheduleHide(delaySeconds: Double = 3.0) {
         hideTask?.cancel()
+        guard engine.isPlaying else { return }
         hideTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
-            guard !Task.isCancelled, !isFailed, !showStats else { return }
-            withAnimation { showControls = false }
+            try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
+            guard !Task.isCancelled, engine.isPlaying, !isFailed, !showStats, !isScrubbing else { return }
+            withAnimation(.easeInOut(duration: 0.25)) {
+                showControls = false
+            }
+            if surface == .fullscreen {
+                NSCursor.setHiddenUntilMouseMoves(true)
+            }
         }
     }
 
     private func toggleFullscreen() {
-        NSApp.keyWindow?.toggleFullScreen(nil)
+        state.togglePlayerFullscreen()
+    }
+
+    private func handleBackAction(for item: PlayableItem) {
+        if state.isPlayerFullscreen {
+            state.exitPlayerFullscreen()
+        } else if item.kind == .movie || item.kind == .series {
+            state.closeInlineVODPlayer()
+        } else {
+            state.stopPlayback()
+        }
+    }
+
+    private func backButtonHelp(for item: PlayableItem) -> String {
+        if state.isPlayerFullscreen { return "Exit Fullscreen (Esc)" }
+        switch item.kind {
+        case .movie: return "Back to Movies"
+        case .series: return "Back to Series"
+        case .live, .catchup: return "Stop & Close Video"
+        }
     }
 
     private func formatTime(_ seconds: TimeInterval) -> String {

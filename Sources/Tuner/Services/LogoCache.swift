@@ -40,7 +40,10 @@ actor LogoCache {
 
         let task = Task<Data?, Never> { [session] in
             var request = URLRequest(url: url)
-            request.setValue("Tuner/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
+            request.setValue(
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
+                forHTTPHeaderField: "User-Agent"
+            )
             guard let (data, response) = try? await session.data(for: request),
                   let http = response as? HTTPURLResponse,
                   (200...299).contains(http.statusCode),

@@ -98,6 +98,8 @@ public struct PlayableItem: Identifiable, Hashable, Codable, Sendable {
     public let liveStreamID: Int?
     public let liveChannel: LiveChannel?
     public let fallbackURLs: [URL]?
+    /// For episodes: the owning series ID (used for Continue Watching and returning to the series).
+    public let parentID: String?
 
     public init(
         id: String,
@@ -111,7 +113,8 @@ public struct PlayableItem: Identifiable, Hashable, Codable, Sendable {
         containerExtension: String? = nil,
         liveStreamID: Int? = nil,
         liveChannel: LiveChannel? = nil,
-        fallbackURLs: [URL]? = nil
+        fallbackURLs: [URL]? = nil,
+        parentID: String? = nil
     ) {
         self.id = id
         self.accountID = accountID
@@ -125,6 +128,7 @@ public struct PlayableItem: Identifiable, Hashable, Codable, Sendable {
         self.liveStreamID = liveStreamID
         self.liveChannel = liveChannel
         self.fallbackURLs = fallbackURLs
+        self.parentID = parentID
     }
 
     /// Ordered deduplicated list of stream URLs to attempt during playback.
@@ -138,6 +142,11 @@ public struct PlayableItem: Identifiable, Hashable, Codable, Sendable {
 
     public var isLive: Bool {
         kind == .live
+    }
+
+    /// Live and catch-up content plays in the Live TV section; movies and episodes play in their own section.
+    public var playsInLiveSection: Bool {
+        kind == .live || kind == .catchup
     }
 
     public var isLikelyUnsupportedByAVPlayer: Bool {

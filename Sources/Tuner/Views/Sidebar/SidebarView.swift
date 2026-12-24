@@ -18,6 +18,8 @@ struct SidebarView: View {
 
                 Section("Library") {
                     sidebarRow(.favorites, count: state.favoriteIDs.count)
+                    sidebarRow(.playlists, count: state.playlists.count)
+                    sidebarRow(.downloads, count: state.downloadManager.downloads.count + state.downloadManager.recordings.count)
                     sidebarRow(.recents, count: state.history.count)
                 }
 
@@ -30,7 +32,7 @@ struct SidebarView: View {
                         ) {
                             state.selectedLiveCategoryID = nil
                         }
-                        ForEach(state.liveCategories) { cat in
+                        ForEach(state.sortedLiveCategories) { cat in
                             let count = state.liveChannels.filter { $0.categoryID == cat.id }.count
                             if count > 0 {
                                 categoryButton(
@@ -51,8 +53,12 @@ struct SidebarView: View {
                             isSelected: state.selectedMovieCategoryID == nil
                         ) {
                             state.selectedMovieCategoryID = nil
+                            if state.isShowingMoviePlayer && !state.isMiniPlayerPresented && state.playerEngine.currentItem != nil {
+                                state.toggleMiniPlayer()
+                            }
+                            state.isShowingMoviePlayer = false
                         }
-                        ForEach(state.movieCategories) { cat in
+                        ForEach(state.sortedMovieCategories) { cat in
                             let count = state.movies.filter { $0.categoryID == cat.id }.count
                             if count > 0 {
                                 categoryButton(
@@ -61,6 +67,10 @@ struct SidebarView: View {
                                     isSelected: state.selectedMovieCategoryID == cat.id
                                 ) {
                                     state.selectedMovieCategoryID = cat.id
+                                    if state.isShowingMoviePlayer && !state.isMiniPlayerPresented && state.playerEngine.currentItem != nil {
+                                        state.toggleMiniPlayer()
+                                    }
+                                    state.isShowingMoviePlayer = false
                                 }
                             }
                         }
@@ -73,8 +83,12 @@ struct SidebarView: View {
                             isSelected: state.selectedSeriesCategoryID == nil
                         ) {
                             state.selectedSeriesCategoryID = nil
+                            if state.isShowingSeriesPlayer && !state.isMiniPlayerPresented && state.playerEngine.currentItem != nil {
+                                state.toggleMiniPlayer()
+                            }
+                            state.isShowingSeriesPlayer = false
                         }
-                        ForEach(state.seriesCategories) { cat in
+                        ForEach(state.sortedSeriesCategories) { cat in
                             let count = state.series.filter { $0.categoryID == cat.id }.count
                             if count > 0 {
                                 categoryButton(
@@ -83,6 +97,10 @@ struct SidebarView: View {
                                     isSelected: state.selectedSeriesCategoryID == cat.id
                                 ) {
                                     state.selectedSeriesCategoryID = cat.id
+                                    if state.isShowingSeriesPlayer && !state.isMiniPlayerPresented && state.playerEngine.currentItem != nil {
+                                        state.toggleMiniPlayer()
+                                    }
+                                    state.isShowingSeriesPlayer = false
                                 }
                             }
                         }

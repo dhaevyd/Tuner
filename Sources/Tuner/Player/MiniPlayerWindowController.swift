@@ -12,6 +12,7 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
 
     func show(appState: AppState) {
         if let existing = panel {
+            existing.title = appState.playerEngine.currentItem?.title ?? "Tuner Mini-Player"
             existing.makeKeyAndOrderFront(nil)
             return
         }
@@ -24,6 +25,7 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
             defer: false
         )
         panel.title = appState.playerEngine.currentItem?.title ?? "Tuner Mini-Player"
+        panel.titleVisibility = .hidden
         panel.titlebarAppearsTransparent = true
         panel.isFloatingPanel = true
         panel.level = .floating
@@ -32,13 +34,19 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         panel.aspectRatio = NSSize(width: 16, height: 9)
         panel.minSize = NSSize(width: 280, height: 158)
         panel.backgroundColor = .black
+        panel.hidesOnDeactivate = false
+        panel.standardWindowButton(.zoomButton)?.isEnabled = false
+        panel.standardWindowButton(.zoomButton)?.isHidden = true
+        panel.standardWindowButton(.miniaturizeButton)?.isHidden = true
         panel.delegate = self
 
         let hosting = NSHostingView(
-            rootView: PlayerStageView(isCompact: true)
+            rootView: PlayerStageView(isCompact: true, surface: .miniPlayer)
                 .environment(appState)
                 .preferredColorScheme(.dark)
         )
+        hosting.frame = contentRect
+        hosting.autoresizingMask = [.width, .height]
         panel.contentView = hosting
 
         if let screen = NSScreen.main {
@@ -50,8 +58,12 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
             panel.setFrameOrigin(origin)
         }
 
-        panel.orderFrontRegardless()
+        panel.makeKeyAndOrderFront(nil)
         self.panel = panel
+    }
+
+    func updateTitle(_ title: String?) {
+        panel?.title = title ?? "Tuner Mini-Player"
     }
 
     func close() {

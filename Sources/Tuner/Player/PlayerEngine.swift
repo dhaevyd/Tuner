@@ -1,3 +1,4 @@
+import AppKit
 import AVFoundation
 import CoreMedia
 import Foundation
@@ -65,6 +66,9 @@ enum PlaybackStatus: Equatable {
 private final class VLCDelegateBridge: NSObject, VLCMediaPlayerDelegate {
     var onStateChanged: ((VLCMediaPlayerState) -> Void)?
     var onBufferingChanged: ((Float) -> Void)?
+    var onLengthChanged: ((Int64) -> Void)?
+    var onRecordingStarted: (() -> Void)?
+    var onRecordingStopped: ((URL?) -> Void)?
 
     func mediaPlayerStateChanged(_ newState: VLCMediaPlayerState) {
         onStateChanged?(newState)
@@ -73,6 +77,18 @@ private final class VLCDelegateBridge: NSObject, VLCMediaPlayerDelegate {
     func mediaPlayerBufferingChanged(_ progress: Float) {
         onBufferingChanged?(progress)
     }
+
+    func mediaPlayerLengthChanged(_ length: Int64) {
+        onLengthChanged?(length)
+    }
+
+    func mediaPlayerStartedRecording(_ player: VLCMediaPlayer) {
+        onRecordingStarted?()
+    }
+
+    func mediaPlayer(_ player: VLCMediaPlayer, recordingStoppedAt url: URL?) {
+        onRecordingStopped?(url)
+    }
 }
 
 @Observable
@@ -80,11 +96,34 @@ private final class VLCDelegateBridge: NSObject, VLCMediaPlayerDelegate {
 final class PlayerEngine {
     let player = AVPlayer()
     let vlcPlayer: VLCMediaPlayer
+    let vlcVideoView: VLCVideoView
+    let avPlayerView: PlayerContainerNSView
 
     var preferredBackend: PlaybackBackend = .vlc
     var activeBackend: PlaybackBackend = .vlc
+    var bufferProfile: StreamBufferProfile = .balanced
+    var preferredLanguage: PreferredLanguage = .none
     var currentItem: PlayableItem?
-    var status: PlaybackStatus = .idle
+    var status: PlaybackStatus = .idle {
+        didSet { syncNowPlaying() }
+    }
+    var playbackRate: Float = 1.0 {
+        didSet {
+            let clamped = max(0.5, min(2.0, playbackRate))
+            if clamped != playbackRate { playbackRate = clamped }
+            if activeBackend == .vlc {
+                vlcPlayer.rate = clamped
+            } else if player.rate > 0 {
+                player.rate = clamped
+            }
+            syncNowPlaying()
+        }
+    }
+    var resolutionBadge: String? = nil
+    var isRecording: Bool = false
+    var recordingElapsedSeconds: TimeInterval = 0
+    var recordingLimitSeconds: TimeInterval? = nil
+    var recordingTitle: String = ""
     var isMuted: Bool = false {
         didSet {
             player.isMuted = isMuted
@@ -105,6 +144,8 @@ final class PlayerEngine {
     var aspectRatio: AspectRatioMode = .fit {
         didSet {
             vlcPlayer.videoFitMode = aspectRatio.vlcFitMode
+            vlcVideoView.fillScreen = (aspectRatio == .fill)
+            avPlayerView.playerLayer.videoGravity = aspectRatio.videoGravity
         }
     }
     var currentTime: TimeInterval = 0
@@ -123,32 +164,66 @@ final class PlayerEngine {
 
     var onProgressUpdate: ((PlayableItem, TimeInterval, TimeInterval) -> Void)?
     var onPlaybackEnded: ((PlayableItem) -> Void)?
+    var onOSDMessage: ((String, String) -> Void)?
+    var onRecordingSaved: ((URL, String, String, TimeInterval) -> Void)?
 
-    private let vlcDelegateBridge = VLCDelegateBridge()
-    private var statusObservation: NSKeyValueObservation?
-    private var timeControlObservation: NSKeyValueObservation?
-    private nonisolated(unsafe) var endObserver: NSObjectProtocol?
-    private nonisolated(unsafe) var periodicTimeObserver: Any?
-    private nonisolated(unsafe) var diagnosticsTask: Task<Void, Never>?
-    private var audibleGroup: AVMediaSelectionGroup?
-    private var legibleGroup: AVMediaSelectionGroup?
-    private var lastReportedSaveTime: Date = .distantPast
-    private var urlCandidates: [URL] = []
-    private var urlAttemptIndex = 0
-    private var uaCandidates: [String?] = [nil]
-    private var uaAttemptIndex = 0
-    private var isAdvancingFallback = false
-    private var probeTask: Task<Void, Never>?
-    private var currentResumeSeconds: TimeInterval?
-    private var vlcDidPlayCurrentAttempt = false
+    let mediaSession = MediaSessionController()
+
+    @ObservationIgnored private let vlcDelegateBridge = VLCDelegateBridge()
+    @ObservationIgnored private var statusObservation: NSKeyValueObservation?
+    @ObservationIgnored private var timeControlObservation: NSKeyValueObservation?
+    @ObservationIgnored private nonisolated(unsafe) var endObserver: NSObjectProtocol?
+    @ObservationIgnored private nonisolated(unsafe) var periodicTimeObserver: Any?
+    @ObservationIgnored private nonisolated(unsafe) var diagnosticsTask: Task<Void, Never>?
+    @ObservationIgnored private var audibleGroup: AVMediaSelectionGroup?
+    @ObservationIgnored private var legibleGroup: AVMediaSelectionGroup?
+    @ObservationIgnored private var lastReportedSaveTime: Date = .distantPast
+    @ObservationIgnored private var urlCandidates: [URL] = []
+    @ObservationIgnored private var urlAttemptIndex = 0
+    @ObservationIgnored private var uaCandidates: [String?] = [nil]
+    @ObservationIgnored private var uaAttemptIndex = 0
+    @ObservationIgnored private var isAdvancingFallback = false
+    @ObservationIgnored private var probeTask: Task<Void, Never>?
+    @ObservationIgnored private var reconnectTask: Task<Void, Never>?
+    @ObservationIgnored private var watchdogTask: Task<Void, Never>?
+    @ObservationIgnored private var currentResumeSeconds: TimeInterval?
+    @ObservationIgnored private var didPlayCurrentAttempt = false
+    @ObservationIgnored private var reconnectAttempt = 0
+    @ObservationIgnored private let maxReconnectAttempts = 4
+    @ObservationIgnored private var playingStableTask: Task<Void, Never>?
+    @ObservationIgnored private var attemptID = 0
+    /// After a user seek, ignore engine time callbacks briefly so the scrubber doesn't jump back.
+    @ObservationIgnored private var seekGraceUntil: Date = .distantPast
+    /// VLCKit delivers state changes asynchronously; ignore the `.stopped` caused by our own stop().
+    @ObservationIgnored private var ignoreVLCStopUntil: Date = .distantPast
+    @ObservationIgnored private var recordingTimerTask: Task<Void, Never>?
+    @ObservationIgnored private var recordingChannelName: String = ""
 
     init() {
+        let videoView = VLCVideoView()
+        videoView.backColor = .black
+        videoView.fillScreen = false
+        videoView.wantsLayer = true
+        videoView.autoresizingMask = [.width, .height]
+        self.vlcVideoView = videoView
+
+        let avView = PlayerContainerNSView()
+        avView.autoresizingMask = [.width, .height]
+        avView.playerLayer.player = player
+        avView.playerLayer.videoGravity = .resizeAspect
+        self.avPlayerView = avView
+
         self.vlcPlayer = VLCMediaPlayer(options: [
             "--no-video-title-show",
-            "--network-caching=1500",
-            "--live-caching=1500",
+            "--network-caching=3000",
+            "--live-caching=3000",
+            "--file-caching=2000",
+            "--avcodec-hw=any",
+            "--avcodec-threads=0",
+            "--drop-late-frames",
             "--clock-jitter=0"
         ])
+        self.vlcPlayer.drawable = videoView
         self.vlcPlayer.delegate = vlcDelegateBridge
         self.vlcPlayer.audio?.volume = Int32(volume * 100)
         self.vlcPlayer.videoFitMode = aspectRatio.vlcFitMode
@@ -166,11 +241,80 @@ final class PlayerEngine {
                 }
             }
         }
+        vlcDelegateBridge.onLengthChanged = { [weak self] length in
+            Task { @MainActor [weak self] in
+                guard let self, self.activeBackend == .vlc, let item = self.currentItem, !item.isLive, length > 0 else { return }
+                self.duration = Double(length) / 1000
+            }
+        }
+        vlcDelegateBridge.onRecordingStarted = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.isRecording = true
+            }
+        }
+        vlcDelegateBridge.onRecordingStopped = { [weak self] url in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let elapsed = self.recordingElapsedSeconds
+                let title = self.recordingTitle
+                let channel = self.recordingChannelName
+                self.recordingTimerTask?.cancel()
+                self.isRecording = false
+                self.recordingElapsedSeconds = 0
+                self.recordingLimitSeconds = nil
+                if let url {
+                    self.onRecordingSaved?(url, title, channel, elapsed)
+                }
+            }
+        }
 
         player.automaticallyWaitsToMinimizeStalling = true
         player.volume = volume
         observeAVPlayerState()
         startPeriodicTimeObserver()
+    }
+
+    /// Moves the single persistent video surface into `host` without recreating the VLCKit drawable.
+    func attachVideoSurface(to host: NSView) {
+        let activeView: NSView = activeBackend == .vlc ? vlcVideoView : avPlayerView
+        let inactiveView: NSView = activeBackend == .vlc ? avPlayerView : vlcVideoView
+
+        if inactiveView.superview === host {
+            inactiveView.removeFromSuperview()
+        }
+        if activeView.superview !== host {
+            activeView.removeFromSuperview()
+            activeView.translatesAutoresizingMaskIntoConstraints = true
+            activeView.frame = host.bounds
+            activeView.autoresizingMask = [.width, .height]
+            host.addSubview(activeView)
+        } else if activeView.frame != host.bounds {
+            activeView.frame = host.bounds
+        }
+        activeView.layoutSubtreeIfNeeded()
+        if activeBackend == .vlc {
+            if (vlcPlayer.drawable as? VLCVideoView) !== vlcVideoView {
+                vlcPlayer.drawable = vlcVideoView
+            }
+            vlcVideoView.fillScreen = (aspectRatio == .fill)
+            vlcPlayer.videoFitMode = aspectRatio.vlcFitMode
+        } else {
+            if avPlayerView.playerLayer.player !== player {
+                avPlayerView.playerLayer.player = player
+            }
+            avPlayerView.playerLayer.videoGravity = aspectRatio.videoGravity
+        }
+        activeView.needsLayout = true
+        activeView.needsDisplay = true
+    }
+
+    func detachVideoSurface(from host: NSView) {
+        if vlcVideoView.superview === host {
+            vlcVideoView.removeFromSuperview()
+        }
+        if avPlayerView.superview === host {
+            avPlayerView.removeFromSuperview()
+        }
     }
 
     deinit {
@@ -188,6 +332,8 @@ final class PlayerEngine {
     }
 
     func play(item: PlayableItem, backend: PlaybackBackend? = nil, resumeAt seconds: TimeInterval? = nil) {
+        // Persist the outgoing item's position before any state is replaced.
+        reportProgressIfNeeded(force: true)
         if let backend {
             preferredBackend = backend
         }
@@ -196,12 +342,14 @@ final class PlayerEngine {
         urlAttemptIndex = 0
         uaCandidates = buildUserAgentCandidates(for: item, backend: activeBackend)
         uaAttemptIndex = 0
-        currentResumeSeconds = seconds
+        currentResumeSeconds = (seconds ?? 0) > 5 ? seconds : nil
+        reconnectAttempt = 0
         startCurrentAttempt(item: item)
     }
 
     func reload(withBackend override: PlaybackBackend? = nil) {
         guard let item = currentItem else { return }
+        reportProgressIfNeeded(force: true)
         if let override {
             activeBackend = override
         } else {
@@ -211,15 +359,31 @@ final class PlayerEngine {
         urlAttemptIndex = 0
         uaCandidates = buildUserAgentCandidates(for: item, backend: activeBackend)
         uaAttemptIndex = 0
-        currentResumeSeconds = item.isLive ? nil : currentTime
+        if !item.isLive {
+            currentResumeSeconds = currentResumeSeconds ?? (currentTime > 5 ? currentTime : nil)
+        } else {
+            currentResumeSeconds = nil
+        }
+        reconnectAttempt = 0
         startCurrentAttempt(item: item)
     }
 
+    /// Saves the current VOD position immediately (e.g. on app quit).
+    func flushProgress() {
+        reportProgressIfNeeded(force: true)
+    }
+
     func stop() {
+        if isRecording {
+            stopRecording()
+        }
         reportProgressIfNeeded(force: true)
         stopBothEngines()
         currentItem = nil
+        currentResumeSeconds = nil
         status = .idle
+        playbackRate = 1.0
+        resolutionBadge = nil
         currentTime = 0
         duration = 0
         isSeekable = false
@@ -231,6 +395,29 @@ final class PlayerEngine {
         showExternalFallbackSuggestion = false
         lastErrorDetail = nil
         activeURLLabel = "—"
+        syncNowPlaying()
+    }
+
+    func play() {
+        guard currentItem != nil else { return }
+        if activeBackend == .vlc {
+            vlcPlayer.play()
+            if playbackRate != 1.0 { vlcPlayer.rate = playbackRate }
+        } else {
+            player.play()
+            if playbackRate != 1.0 { player.rate = playbackRate }
+        }
+        status = .playing
+    }
+
+    func pause() {
+        guard currentItem != nil else { return }
+        if activeBackend == .vlc {
+            vlcPlayer.pause()
+        } else {
+            player.pause()
+        }
+        status = .paused
     }
 
     func togglePlayPause() {
@@ -241,6 +428,7 @@ final class PlayerEngine {
                 status = .paused
             } else {
                 vlcPlayer.play()
+                if playbackRate != 1.0 { vlcPlayer.rate = playbackRate }
                 status = .playing
             }
         } else {
@@ -249,6 +437,7 @@ final class PlayerEngine {
                 status = .paused
             } else {
                 player.play()
+                if playbackRate != 1.0 { player.rate = playbackRate }
                 status = .playing
             }
         }
@@ -256,30 +445,87 @@ final class PlayerEngine {
 
     func toggleMute() {
         isMuted.toggle()
+        onOSDMessage?(isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill", isMuted ? "Muted" : "Unmuted")
     }
 
     func seek(to seconds: TimeInterval) {
-        guard isSeekable else { return }
-        let clamped = max(0, duration > 0 ? min(duration, seconds) : seconds)
-        if activeBackend == .vlc {
-            vlcPlayer.time = VLCTime(int: Int32(clamped * 1000))
-        } else {
-            let target = CMTime(seconds: clamped, preferredTimescale: 600)
-            player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+        guard isSeekable, currentItem != nil else { return }
+        var target = max(0, seconds)
+        if duration > 0 {
+            target = min(target, max(0, duration - 1))
         }
-        currentTime = clamped
+        if activeBackend == .vlc {
+            vlcPlayer.time = VLCTime(number: NSNumber(value: Int64(target * 1000)))
+        } else {
+            let cmTarget = CMTime(seconds: target, preferredTimescale: 600)
+            player.seek(to: cmTarget, toleranceBefore: .zero, toleranceAfter: .zero)
+        }
+        currentResumeSeconds = nil
+        currentTime = target
+        seekGraceUntil = Date().addingTimeInterval(1.5)
     }
 
     func skip(by delta: TimeInterval) {
         guard isSeekable else { return }
         seek(to: currentTime + delta)
+        let label = delta > 0 ? "+\(Int(delta))s" : "\(Int(delta))s"
+        onOSDMessage?(delta > 0 ? "goforward.10" : "gobackward.10", label)
     }
 
     func cycleAspectRatio() {
         let all = AspectRatioMode.allCases
         if let idx = all.firstIndex(of: aspectRatio) {
             aspectRatio = all[(idx + 1) % all.count]
+            onOSDMessage?("aspectratio", "Aspect: \(aspectRatio.label)")
         }
+    }
+
+    func setPlaybackRate(_ rate: Float) {
+        guard let item = currentItem, !item.isLive else { return }
+        playbackRate = rate
+        let formatted = rate == floor(rate) ? String(format: "%.0f×", rate) : String(format: "%.2g×", rate)
+        onOSDMessage?("speedometer", "Speed: \(formatted)")
+    }
+
+    func startRecording(toDirectory directory: URL, title: String, channelName: String, limitSeconds: TimeInterval?) {
+        guard activeBackend == .vlc, currentItem != nil, !isRecording else { return }
+        recordingTitle = title
+        recordingChannelName = channelName
+        recordingElapsedSeconds = 0
+        recordingLimitSeconds = limitSeconds
+        isRecording = true
+        vlcPlayer.startRecording(atPath: directory.path)
+        onOSDMessage?("record.circle.fill", "Recording Started")
+
+        recordingTimerTask?.cancel()
+        recordingTimerTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard let self, !Task.isCancelled, self.isRecording else { break }
+                self.recordingElapsedSeconds += 1
+                if let limit = self.recordingLimitSeconds, self.recordingElapsedSeconds >= limit {
+                    self.stopRecording()
+                    break
+                }
+            }
+        }
+    }
+
+    func stopRecording() {
+        guard isRecording else { return }
+        recordingTimerTask?.cancel()
+        vlcPlayer.stopRecording()
+        onOSDMessage?("stop.circle.fill", "Recording Saved")
+    }
+
+    private func syncNowPlaying() {
+        mediaSession.updateNowPlaying(
+            item: currentItem,
+            isPlaying: status == .playing,
+            currentTime: currentTime,
+            duration: duration,
+            rate: playbackRate
+        )
     }
 
     func selectAudioTrack(_ track: MediaTrackOption) {
@@ -317,6 +563,9 @@ final class PlayerEngine {
     private func stopBothEngines() {
         cleanupAVObservers()
         probeTask?.cancel()
+        reconnectTask?.cancel()
+        watchdogTask?.cancel()
+        playingStableTask?.cancel()
         diagnosticsTask?.cancel()
         isAdvancingFallback = false
 
@@ -324,16 +573,21 @@ final class PlayerEngine {
         player.replaceCurrentItem(with: nil)
 
         if vlcPlayer.isPlaying || vlcPlayer.state != .stopped {
+            ignoreVLCStopUntil = Date().addingTimeInterval(1.0)
             vlcPlayer.stop()
         }
         vlcPlayer.media = nil
     }
 
     private func startCurrentAttempt(item: PlayableItem) {
-        reportProgressIfNeeded(force: true)
+        // Retries of the same item keep their saved position (pending resume wins over a 0s playhead).
+        if currentItem?.id == item.id {
+            reportProgressIfNeeded(force: true)
+        }
         stopBothEngines()
 
         guard !urlCandidates.isEmpty else {
+            currentItem = item
             status = .failed("No valid stream URL available.")
             return
         }
@@ -341,9 +595,12 @@ final class PlayerEngine {
         let targetURL = urlCandidates[min(urlAttemptIndex, urlCandidates.count - 1)]
         let chosenUA = uaAttemptIndex < uaCandidates.count ? uaCandidates[uaAttemptIndex] : nil
 
+        attemptID += 1
         currentItem = item
         status = .loading
-        currentTime = 0
+        playbackRate = 1.0
+        resolutionBadge = nil
+        currentTime = currentResumeSeconds ?? 0
         duration = 0
         isSeekable = false
         audioTracks = []
@@ -354,7 +611,7 @@ final class PlayerEngine {
         activeURLLabel = Self.redactedURLString(targetURL)
         activeUserAgentLabel = chosenUA ?? (activeBackend == .vlc ? "libVLC Default" : "Native AVPlayer")
         showExternalFallbackSuggestion = (activeBackend == .avPlayer && item.isLikelyUnsupportedByAVPlayer)
-        vlcDidPlayCurrentAttempt = false
+        didPlayCurrentAttempt = false
 
         if activeBackend == .vlc {
             startVLCPlayback(item: item, url: targetURL, userAgent: chosenUA)
@@ -362,6 +619,24 @@ final class PlayerEngine {
             startAVPlayback(item: item, url: targetURL, userAgent: chosenUA)
         }
         startDiagnosticsLoop()
+        startWatchdog(for: item)
+    }
+
+    /// Fails over to the next URL/User-Agent if a stream never starts (some panels hang instead of erroring).
+    private func startWatchdog(for item: PlayableItem) {
+        watchdogTask?.cancel()
+        let myAttempt = attemptID
+        watchdogTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 25_000_000_000)
+            guard let self, !Task.isCancelled, self.attemptID == myAttempt,
+                  self.currentItem?.id == item.id, !self.didPlayCurrentAttempt else { return }
+            switch self.status {
+            case .loading, .buffering:
+                self.handleAttemptFailure(message: "Timed out waiting for the stream to start.", allowFallback: true)
+            default:
+                break
+            }
+        }
     }
 
     // MARK: - VLCKit Playback
@@ -371,16 +646,26 @@ final class PlayerEngine {
             handleAttemptFailure(message: "VLCKit could not create media for URL.", allowFallback: true)
             return
         }
-        media.addOption(":network-caching=\(item.isLive ? 1500 : 2500)")
-        media.addOption(":live-caching=1500")
+        // Tuned buffering + hardware decoding + auto deinterlacing for smooth 4K/UHD & interlaced live TV.
+        media.addOption(":network-caching=\(item.isLive ? bufferProfile.vlcLiveCachingMs : bufferProfile.vlcVODCachingMs)")
+        media.addOption(":live-caching=\(bufferProfile.vlcLiveCachingMs)")
+        media.addOption(":file-caching=2000")
+        media.addOption(":avcodec-hw=any")
+        media.addOption(":avcodec-threads=0")
+        media.addOption(":drop-late-frames")
+        media.addOption(":deinterlace=-1")
         media.addOption(":http-reconnect")
         media.addOption(":http-forward-cookies")
         if let userAgent, !userAgent.isEmpty {
             media.addOption(":http-user-agent=\(userAgent)")
         }
+        if (vlcPlayer.drawable as? VLCVideoView) !== vlcVideoView {
+            vlcPlayer.drawable = vlcVideoView
+        }
         vlcPlayer.media = media
         vlcPlayer.audio?.isMuted = isMuted
         vlcPlayer.audio?.volume = Int32(volume * 100)
+        vlcVideoView.fillScreen = (aspectRatio == .fill)
         vlcPlayer.videoFitMode = aspectRatio.vlcFitMode
         vlcPlayer.play()
     }
@@ -389,27 +674,54 @@ final class PlayerEngine {
         guard activeBackend == .vlc, let item = currentItem else { return }
         switch newState {
         case .opening:
-            status = .loading
+            if !didPlayCurrentAttempt {
+                status = .loading
+            }
         case .playing:
-            vlcDidPlayCurrentAttempt = true
+            didPlayCurrentAttempt = true
             lastErrorDetail = nil
             status = .playing
             isSeekable = !item.isLive && vlcPlayer.isSeekable
-            if let resume = currentResumeSeconds, resume > 5, isSeekable {
-                currentResumeSeconds = nil
-                vlcPlayer.time = VLCTime(int: Int32(resume * 1000))
-            }
+            applyPendingVLCResumeIfPossible()
             refreshVLCTracks()
+            // Reset the reconnect counter only once playback stays stable for 15s.
+            playingStableTask?.cancel()
+            if reconnectAttempt > 0 {
+                playingStableTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 15_000_000_000)
+                    guard let self, !Task.isCancelled, self.status == .playing, self.currentItem?.id == item.id else { return }
+                    self.reconnectAttempt = 0
+                }
+            }
         case .paused:
             status = .paused
         case .error:
+            if didPlayCurrentAttempt && attemptReconnect(for: item, reason: "Stream interrupted — reconnecting…") {
+                return
+            }
             handleAttemptFailure(message: "VLCKit could not play this stream.", allowFallback: true)
         case .stopped:
-            if !vlcDidPlayCurrentAttempt && !isAdvancingFallback {
-                if case .loading = status {
+            guard !isAdvancingFallback, Date() >= ignoreVLCStopUntil, status != .idle else { return }
+            if didPlayCurrentAttempt {
+                if item.isLive {
+                    if !attemptReconnect(for: item, reason: "Live stream ended — reconnecting…") {
+                        status = .failed("Live stream ended.")
+                    }
+                    return
+                }
+                // VOD / catch-up: either the title finished or the connection dropped mid-way.
+                let nearEnd = duration > 0 && currentTime >= duration - 20
+                if nearEnd || duration <= 0 {
+                    finishVODPlayback(item)
+                } else if !attemptReconnect(for: item, reason: "Connection dropped — resuming…") {
+                    status = .failed("Playback stopped unexpectedly.")
+                }
+            } else {
+                switch status {
+                case .loading, .buffering:
                     handleAttemptFailure(message: "Stream closed before playback started.", allowFallback: true)
-                } else if case .buffering = status {
-                    handleAttemptFailure(message: "Stream closed before playback started.", allowFallback: true)
+                default:
+                    break
                 }
             }
         case .stopping, .nothingSpecial:
@@ -419,12 +731,53 @@ final class PlayerEngine {
         }
     }
 
+    private func finishVODPlayback(_ item: PlayableItem) {
+        if duration > 0 {
+            currentTime = duration
+        }
+        currentResumeSeconds = nil
+        status = .paused
+        reportProgressIfNeeded(force: true)
+        onPlaybackEnded?(item)
+    }
+
+    private func applyPendingVLCResumeIfPossible() {
+        guard let resume = currentResumeSeconds, didPlayCurrentAttempt, vlcPlayer.isSeekable else { return }
+        currentResumeSeconds = nil
+        guard resume > 5 else { return }
+        vlcPlayer.time = VLCTime(number: NSNumber(value: Int64(resume * 1000)))
+        currentTime = resume
+        seekGraceUntil = Date().addingTimeInterval(2.0)
+    }
+
+    private func attemptReconnect(for item: PlayableItem, reason: String) -> Bool {
+        guard reconnectAttempt < maxReconnectAttempts else { return false }
+        reconnectAttempt += 1
+        let attempt = reconnectAttempt
+        let delaySeconds = min(6.0, Double(attempt) * 1.5)
+        if !item.isLive {
+            currentResumeSeconds = currentResumeSeconds ?? (currentTime > 5 ? currentTime : nil)
+        }
+        status = .buffering
+        lastErrorDetail = "\(reason) (attempt \(attempt)/\(maxReconnectAttempts))"
+        isAdvancingFallback = true
+        reconnectTask?.cancel()
+        reconnectTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
+            guard let self, !Task.isCancelled, self.currentItem?.id == item.id else { return }
+            self.isAdvancingFallback = false
+            self.startCurrentAttempt(item: item)
+        }
+        return true
+    }
+
     private func refreshVLCTracks() {
         let aud = vlcPlayer.audioTracks
         audioTracks = aud.enumerated().map { idx, t in
             MediaTrackOption(id: "vlc-aud-\(t.trackId)", displayName: t.trackName, avOption: nil, vlcTrackIndex: idx)
         }
         selectedAudioTrackID = aud.first(where: { $0.isSelected }).map { "vlc-aud-\($0.trackId)" }
+        applyPreferredAudioTrackIfNeeded()
 
         let txt = vlcPlayer.textTracks
         if txt.isEmpty {
@@ -455,7 +808,9 @@ final class PlayerEngine {
 
         let asset = AVURLAsset(url: url, options: options)
         let playerItem = AVPlayerItem(asset: asset)
-        playerItem.preferredForwardBufferDuration = item.isLive ? 4 : 10
+        playerItem.preferredForwardBufferDuration = item.isLive ? bufferProfile.avLiveBufferSeconds : 15
+        playerItem.preferredPeakBitRate = 0
+        playerItem.canUseNetworkResourcesForLiveStreamingWhilePaused = false
 
         statusObservation = playerItem.observe(\.status, options: [.new, .initial]) { [weak self] observed, _ in
             let itemStatus = observed.status
@@ -785,6 +1140,7 @@ final class PlayerEngine {
                 MediaTrackOption(id: "aud-\(idx)-\(opt.displayName)", displayName: opt.displayName, avOption: opt, vlcTrackIndex: nil)
             }
             selectedAudioTrackID = audioTracks.first(where: { $0.avOption == current })?.id ?? audioTracks.first?.id
+            applyPreferredAudioTrackIfNeeded()
         } else {
             audibleGroup = nil
             audioTracks = []
@@ -835,7 +1191,7 @@ final class PlayerEngine {
             Task { @MainActor [weak self] in
                 guard let self, self.activeBackend == .avPlayer, let playerItem = self.player.currentItem else { return }
                 let sec = time.seconds
-                if sec.isFinite && sec >= 0 {
+                if sec.isFinite && sec >= 0 && Date() >= self.seekGraceUntil {
                     self.currentTime = sec
                 }
                 let dur = playerItem.duration.seconds
@@ -858,19 +1214,31 @@ final class PlayerEngine {
                 guard let self, !Task.isCancelled else { continue }
 
                 if self.activeBackend == .vlc {
-                    if let ms = self.vlcPlayer.time.value?.doubleValue, ms >= 0 {
+                    if Date() >= self.seekGraceUntil, let ms = self.vlcPlayer.time.value?.doubleValue, ms >= 0 {
                         self.currentTime = ms / 1000
                     }
                     if let lenMs = self.vlcPlayer.media?.length.value?.doubleValue, lenMs > 0 {
                         self.duration = lenMs / 1000
-                        if let item = self.currentItem, !item.isLive {
-                            self.isSeekable = self.vlcPlayer.isSeekable
-                        }
+                    }
+                    if let item = self.currentItem, !item.isLive {
+                        self.isSeekable = self.vlcPlayer.isSeekable && self.duration > 0
+                        self.applyPendingVLCResumeIfPossible()
                     }
                     var snap = StreamDiagnostics(uri: self.activeURLLabel)
                     let size = self.vlcPlayer.videoSize
                     if size.width > 0 && size.height > 0 {
-                        snap.resolution = "\(Int(size.width)) × \(Int(size.height))"
+                        let tag = size.width >= 3800 ? " (4K)" : ""
+                        snap.resolution = "\(Int(size.width)) × \(Int(size.height))\(tag)"
+                        self.resolutionBadge = Self.badge(for: size)
+                    }
+                    if let stats = self.vlcPlayer.media?.statistics {
+                        if stats.inputBitrate > 0 {
+                            snap.observedBitrateMbps = String(format: "%.2f Mbps", Double(stats.inputBitrate) * 8.0)
+                        }
+                        if stats.demuxBitrate > 0 {
+                            snap.indicatedBitrateMbps = String(format: "%.2f Mbps", Double(stats.demuxBitrate) * 8.0)
+                        }
+                        snap.droppedFrames = Int(stats.lostPictures)
                     }
                     self.diagnostics = snap
                     self.reportProgressIfNeeded(force: false)
@@ -878,7 +1246,9 @@ final class PlayerEngine {
                     var snap = StreamDiagnostics(uri: self.activeURLLabel)
                     let size = item.presentationSize
                     if size.width > 0 && size.height > 0 {
-                        snap.resolution = "\(Int(size.width)) × \(Int(size.height))"
+                        let tag = size.width >= 3800 ? " (4K)" : ""
+                        snap.resolution = "\(Int(size.width)) × \(Int(size.height))\(tag)"
+                        self.resolutionBadge = Self.badge(for: size)
                     }
                     if let event = item.accessLog()?.events.last {
                         if event.indicatedBitrate > 0 {
@@ -898,10 +1268,57 @@ final class PlayerEngine {
 
     private func reportProgressIfNeeded(force: Bool) {
         guard let item = currentItem, !item.isLive else { return }
+        // Don't clobber an existing resume point with 0 before playback/resume settles.
+        guard currentTime >= 5 || (duration > 0 && currentTime >= duration * 0.94) else { return }
         let now = Date()
         guard force || now.timeIntervalSince(lastReportedSaveTime) >= 5 else { return }
         lastReportedSaveTime = now
         onProgressUpdate?(item, currentTime, duration)
+    }
+
+    /// Selects the preferred audio track (explicit Settings language, or English when playing from an English section).
+    func applyPreferredAudioTrackIfNeeded() {
+        guard audioTracks.count > 1 else { return }
+        let targetLang: PreferredLanguage
+        if preferredLanguage != .none {
+            targetLang = preferredLanguage
+        } else if let item = currentItem,
+                  PreferredLanguage.english.matches(name: item.title, categoryName: item.subtitle) {
+            targetLang = .english
+        } else {
+            return
+        }
+
+        if let current = audioTracks.first(where: { $0.id == selectedAudioTrackID }),
+           Self.audioTrackMatches(current.displayName, language: targetLang) {
+            return
+        }
+        if let match = audioTracks.first(where: { Self.audioTrackMatches($0.displayName, language: targetLang) }) {
+            selectAudioTrack(match)
+        }
+    }
+
+    private nonisolated static func audioTrackMatches(_ displayName: String, language: PreferredLanguage) -> Bool {
+        if language.matches(text: displayName) { return true }
+        // Audio track labels are often short ISO codes like "en", "eng", "English (5.1)"
+        let tokens = displayName.uppercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
+        switch language {
+        case .english: return tokens.contains("EN") || tokens.contains("ENG") || tokens.contains("ENGLISH")
+        case .french: return tokens.contains("FR") || tokens.contains("FRA") || tokens.contains("FRE") || tokens.contains("FRENCH")
+        case .spanish: return tokens.contains("ES") || tokens.contains("ESP") || tokens.contains("SPA") || tokens.contains("SPANISH")
+        case .german: return tokens.contains("DE") || tokens.contains("DEU") || tokens.contains("GER") || tokens.contains("GERMAN")
+        case .italian: return tokens.contains("IT") || tokens.contains("ITA") || tokens.contains("ITALIAN")
+        case .portuguese: return tokens.contains("PT") || tokens.contains("POR") || tokens.contains("PORTUGUESE")
+        case .arabic: return tokens.contains("AR") || tokens.contains("ARA") || tokens.contains("ARABIC")
+        default: return false
+        }
+    }
+
+    private nonisolated static func badge(for size: CGSize) -> String? {
+        if size.width >= 3800 || size.height >= 2100 { return "4K" }
+        if size.width >= 1900 || size.height >= 1060 { return "1080p" }
+        if size.width >= 1260 || size.height >= 700 { return "720p" }
+        return nil
     }
 
     private func cleanupAVObservers() {

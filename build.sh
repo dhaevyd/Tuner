@@ -98,6 +98,13 @@ echo "▸ Ad-hoc signing ${APP_BUNDLE}..."
 codesign --force --deep --sign - "$FRAMEWORKS_DIR/VLCKit.framework" >/dev/null 2>&1 || true
 codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
 
+# Refresh Finder / LaunchServices icon registration
+touch "$APP_BUNDLE"
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+if [[ -x "$LSREGISTER" ]]; then
+  "$LSREGISTER" -f "$APP_BUNDLE" >/dev/null 2>&1 || true
+fi
+
 echo "▸ App bundle size:"
 du -sh "$APP_BUNDLE"
 echo "✓ Done: $APP_BUNDLE"

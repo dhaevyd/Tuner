@@ -30,6 +30,55 @@ struct EmptyStateView: View {
     }
 }
 
+struct CatalogLoadingView: View {
+    let status: String
+    @State private var pulse = false
+
+    var body: some View {
+        VStack(spacing: 18) {
+            ZStack {
+                Circle()
+                    .fill(Color.accentColor.opacity(0.12))
+                    .frame(width: 76, height: 76)
+                    .scaleEffect(pulse ? 1.08 : 0.9)
+                ProgressView()
+                    .controlSize(.large)
+                    .tint(.accentColor)
+            }
+
+            VStack(spacing: 6) {
+                Text("Getting Tuner ready")
+                    .font(.title3.weight(.semibold))
+                Text(status.nilIfBlank ?? "Loading channels, movies, and series…")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+            }
+
+            HStack(spacing: 8) {
+                ForEach(0..<5, id: \.self) { index in
+                    RoundedRectangle(cornerRadius: 3)
+                        .fill(Color.accentColor.opacity(pulse ? (index.isMultiple(of: 2) ? 0.75 : 0.28) : 0.28))
+                        .frame(width: 28, height: 5)
+                }
+            }
+        }
+        .padding(28)
+        .frame(width: 340)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(.white.opacity(0.12)))
+        .shadow(color: .black.opacity(0.25), radius: 24, y: 10)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(.black.opacity(0.18))
+        .task {
+            withAnimation(.easeInOut(duration: 0.85).repeatForever(autoreverses: true)) {
+                pulse = true
+            }
+        }
+    }
+}
+
 struct ToastBannerView: View {
     let message: String
     let isError: Bool

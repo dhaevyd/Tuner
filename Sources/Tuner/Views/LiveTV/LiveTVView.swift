@@ -59,6 +59,10 @@ struct LiveTVView: View {
                 List {
                     ForEach(displayedChannels) { channel in
                         channelRow(channel)
+                            .contentShape(Rectangle())
+                            .contextMenu {
+                                channelContextMenu(channel)
+                            }
                             .listRowInsets(EdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8))
                             .listRowBackground(
                                 RoundedRectangle(cornerRadius: 8)
@@ -139,19 +143,35 @@ struct LiveTVView: View {
         .onTapGesture {
             state.playLiveChannel(channel)
         }
-        .contextMenu {
-            Button("Play") { state.playLiveChannel(channel) }
-            Button("Open in External Player") { state.openInExternalPlayer(channel.asPlayableItem()) }
-            Divider()
-            Button(state.isFavorite(channel.id) ? "Remove from Favorites" : "Add to Favorites") {
-                state.toggleFavorite(channel.id)
-            }
+    }
+
+    @ViewBuilder
+    private func channelContextMenu(_ channel: LiveChannel) -> some View {
+        Button {
+            state.playLiveChannel(channel)
+        } label: {
+            Label("Play", systemImage: "play.fill")
         }
+        Button {
+            state.openInExternalPlayer(channel.asPlayableItem())
+        } label: {
+            Label("Open in External Player", systemImage: "arrow.up.right.square")
+        }
+        Divider()
+        Button {
+            state.toggleFavorite(channel.id)
+        } label: {
+            Label(
+                state.isFavorite(channel.id) ? "Remove from Favorites" : "Add to Favorites",
+                systemImage: state.isFavorite(channel.id) ? "star.slash" : "star"
+            )
+        }
+        PlaylistContextMenu(item: channel.asPlayableItem())
     }
 
     private var playerAndSchedulePane: some View {
         VStack(spacing: 0) {
-            PlayerStageView(isCompact: false)
+            PlayerStageView(isCompact: false, surface: .inline)
                 .frame(minHeight: 320, maxHeight: .infinity)
                 .layoutPriority(1)
 

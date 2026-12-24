@@ -22,12 +22,233 @@ enum PlaybackBackend: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum StreamBufferProfile: String, Codable, CaseIterable, Identifiable, Sendable {
+    case lowLatency
+    case balanced
+    case ultra4K
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .lowLatency: return "Low Latency (1.5s — fast zapping)"
+        case .balanced: return "Balanced (3.0s — recommended)"
+        case .ultra4K: return "4K / High-Bitrate Stable (5.0s)"
+        }
+    }
+
+    var vlcLiveCachingMs: Int {
+        switch self {
+        case .lowLatency: return 1500
+        case .balanced: return 3000
+        case .ultra4K: return 5000
+        }
+    }
+
+    var vlcVODCachingMs: Int {
+        switch self {
+        case .lowLatency: return 2500
+        case .balanced: return 4000
+        case .ultra4K: return 6000
+        }
+    }
+
+    var avLiveBufferSeconds: TimeInterval {
+        switch self {
+        case .lowLatency: return 3
+        case .balanced: return 6
+        case .ultra4K: return 10
+        }
+    }
+}
+
+enum PreferredLanguage: String, Codable, CaseIterable, Identifiable, Sendable {
+    case none
+    case english
+    case french
+    case spanish
+    case german
+    case italian
+    case portuguese
+    case arabic
+    case turkish
+    case dutch
+    case polish
+    case russian
+    case hindi
+    case chinese
+    case japanese
+    case korean
+    case greek
+    case swedish
+    case romanian
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .none: return "None (Default Order)"
+        case .english: return "English (EN / UK / US / CA / AU)"
+        case .french: return "French (FR / VF / VOSTFR)"
+        case .spanish: return "Spanish (ES / LATINO / MX)"
+        case .german: return "German (DE / AT / CH)"
+        case .italian: return "Italian (IT)"
+        case .portuguese: return "Portuguese (PT / BR)"
+        case .arabic: return "Arabic (AR)"
+        case .turkish: return "Turkish (TR)"
+        case .dutch: return "Dutch (NL / BE)"
+        case .polish: return "Polish (PL)"
+        case .russian: return "Russian (RU)"
+        case .hindi: return "Hindi / Indian (HI / IN)"
+        case .chinese: return "Chinese (ZH / CN / HK)"
+        case .japanese: return "Japanese (JA / JP)"
+        case .korean: return "Korean (KO / KR)"
+        case .greek: return "Greek (EL / GR)"
+        case .swedish: return "Swedish (SV / SE)"
+        case .romanian: return "Romanian (RO)"
+        }
+    }
+
+    /// Unambiguous full words / codes that identify the language anywhere in a title or category.
+    private var strongTokens: Set<String> {
+        switch self {
+        case .none: return []
+        case .english: return ["ENG", "ENGLISH", "USA", "GBR", "CAN", "AUS", "IRE", "BRITISH", "AMERICAN"]
+        case .french: return ["FRA", "FRE", "FRENCH", "FRANCAIS", "FRANÇAIS", "VOSTFR", "VFF", "QUEBEC", "BELGIQUE", "SUISSE"]
+        case .spanish: return ["ESP", "SPA", "SPANISH", "ESPANOL", "ESPAÑOL", "LATINO", "MEX", "MEXICO", "ARG", "COL", "CASTELLANO"]
+        case .german: return ["DEU", "GER", "GERMAN", "DEUTSCH"]
+        case .italian: return ["ITA", "ITALIAN", "ITALIANO"]
+        case .portuguese: return ["POR", "PORTUGUESE", "PORTUGUES", "PORTUGUÊS", "BRA", "BRAZIL", "BRASIL"]
+        case .arabic: return ["ARA", "ARABIC", "ARAB", "ARABIA", "EGY", "UAE", "KSA", "MAGHREB"]
+        case .turkish: return ["TUR", "TURKISH", "TURK", "TÜRK", "TURKIYE", "TÜRKIYE"]
+        case .dutch: return ["NLD", "DUTCH", "NEDERLANDS", "FLEMISH"]
+        case .polish: return ["POL", "POLISH", "POLSKA", "POLSKI"]
+        case .russian: return ["RUS", "RUSSIAN", "RUSSIA"]
+        case .hindi: return ["HIN", "HINDI", "IND", "INDIA", "INDIAN", "BOLLYWOOD", "DESI"]
+        case .chinese: return ["CHN", "CHINESE", "MANDARIN", "CANTONESE"]
+        case .japanese: return ["JPN", "JAPANESE", "JAPAN"]
+        case .korean: return ["KOR", "KOREAN", "KOREA"]
+        case .greek: return ["GRE", "GREEK", "GREECE"]
+        case .swedish: return ["SWE", "SWEDISH", "SWEDEN"]
+        case .romanian: return ["ROU", "ROM", "ROMANIAN", "ROMANIA"]
+        }
+    }
+
+    /// Short 2-letter IPTV prefix/bracket tags (matched only in tag positions to avoid false positives like "in" or "us").
+    private var shortTagTokens: Set<String> {
+        switch self {
+        case .none: return []
+        case .english: return ["EN", "UK", "US", "GB", "CA", "AU", "IE", "NZ"]
+        case .french: return ["FR", "VF", "QC"]
+        case .spanish: return ["ES", "MX", "CO", "CL", "PE"]
+        case .german: return ["DE", "AT", "CH"]
+        case .italian: return ["IT"]
+        case .portuguese: return ["PT", "BR"]
+        case .arabic: return ["AR", "EG", "SA"]
+        case .turkish: return ["TR"]
+        case .dutch: return ["NL", "BE", "VL"]
+        case .polish: return ["PL"]
+        case .russian: return ["RU"]
+        case .hindi: return ["HI", "IN"]
+        case .chinese: return ["ZH", "CN", "HK", "TW"]
+        case .japanese: return ["JA", "JP"]
+        case .korean: return ["KO", "KR"]
+        case .greek: return ["EL", "GR"]
+        case .swedish: return ["SV", "SE"]
+        case .romanian: return ["RO"]
+        }
+    }
+
+    private static let leadingQualifiers: Set<String> = [
+        "VIP", "4K", "UHD", "FHD", "HD", "SD", "RAW", "HEVC", "H265", "LIVE", "VOD", "PPV", "24", "7", "TOP", "NEW"
+    ]
+
+    func matches(text: String) -> Bool {
+        guard self != .none else { return false }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+
+        // Extract alphanumeric tokens with their index ranges in `trimmed`.
+        var tokens: [(raw: Substring, upper: String, start: String.Index, end: String.Index)] = []
+        var idx = trimmed.startIndex
+        while idx < trimmed.endIndex {
+            while idx < trimmed.endIndex && !trimmed[idx].isLetter && !trimmed[idx].isNumber {
+                idx = trimmed.index(after: idx)
+            }
+            guard idx < trimmed.endIndex else { break }
+            let start = idx
+            while idx < trimmed.endIndex && (trimmed[idx].isLetter || trimmed[idx].isNumber) {
+                idx = trimmed.index(after: idx)
+            }
+            let raw = trimmed[start..<idx]
+            tokens.append((raw: raw, upper: raw.uppercased(), start: start, end: idx))
+        }
+        guard !tokens.isEmpty else { return false }
+
+        // 1. Unambiguous language/country words anywhere as a whole token.
+        for token in tokens where strongTokens.contains(token.upper) {
+            return true
+        }
+
+        // 2. Short 2-letter codes at prefix position (after optional quality/VIP badges like "4K UK | ...").
+        var prefixIndex = 0
+        while prefixIndex < tokens.count && Self.leadingQualifiers.contains(tokens[prefixIndex].upper) {
+            prefixIndex += 1
+        }
+        if prefixIndex < tokens.count {
+            let tok = tokens[prefixIndex]
+            if shortTagTokens.contains(tok.upper) && (String(tok.raw) == tok.upper || trimmed.contains("|") || trimmed.contains(":")) {
+                return true
+            }
+        }
+
+        // 3. Short 2-letter codes in explicit tag positions: "[EN]", "(UK)", "| FR |", "ES |", "DE:", "PT - ".
+        for tok in tokens where shortTagTokens.contains(tok.upper) {
+            let prevChar: Character? = tok.start > trimmed.startIndex ? trimmed[trimmed.index(before: tok.start)] : nil
+            let nextChar: Character? = tok.end < trimmed.endIndex ? trimmed[tok.end] : nil
+
+            // Enclosed in brackets or parentheses: [EN], (UK)
+            if (prevChar == "[" && nextChar == "]") || (prevChar == "(" && nextChar == ")") {
+                return true
+            }
+
+            // Look past optional spaces after token for a tag delimiter (|, :, -, /)
+            var scan = tok.end
+            while scan < trimmed.endIndex && trimmed[scan] == " " {
+                scan = trimmed.index(after: scan)
+            }
+            if scan < trimmed.endIndex {
+                let delim = trimmed[scan]
+                if delim == "|" || delim == ":" || (delim == "-" && nextChar == " ") {
+                    // Require uppercase tag or leading delimiter to avoid false positives in normal sentences.
+                    if String(tok.raw) == tok.upper || prevChar == nil || prevChar == "|" || prevChar == "[" || prevChar == "(" {
+                        return true
+                    }
+                }
+            }
+        }
+
+        return false
+    }
+
+    func matches(name: String, categoryName: String? = nil) -> Bool {
+        guard self != .none else { return false }
+        if let categoryName, matches(text: categoryName) {
+            return true
+        }
+        return matches(text: name)
+    }
+}
+
 struct AppSettings: Codable, Sendable, Equatable {
     var playbackBackend: PlaybackBackend = .vlc
     var defaultStreamFormat: XtreamStreamFormat = .m3u8
     /// Empty string lets the engine use standard player defaults (avoids 403 blocks on strict panels/WAFs).
     var defaultUserAgent: String = ""
     var preferredExternalPlayer: ExternalPlayer = .auto
+    var preferredLanguage: PreferredLanguage = .none
+    var bufferProfile: StreamBufferProfile = .balanced
+    var autoPlayNextEpisode: Bool = true
     var autoRefreshEPGHours: Int = 12
     var autoFallbackToExternalPlayer: Bool = false
     var showChannelNumbers: Bool = true
@@ -40,10 +261,21 @@ struct AppSettings: Codable, Sendable, Equatable {
         defaultStreamFormat = (try? c.decode(XtreamStreamFormat.self, forKey: .defaultStreamFormat)) ?? .m3u8
         defaultUserAgent = (try? c.decode(String.self, forKey: .defaultUserAgent)) ?? ""
         preferredExternalPlayer = (try? c.decode(ExternalPlayer.self, forKey: .preferredExternalPlayer)) ?? .auto
+        preferredLanguage = (try? c.decode(PreferredLanguage.self, forKey: .preferredLanguage)) ?? .none
+        bufferProfile = (try? c.decode(StreamBufferProfile.self, forKey: .bufferProfile)) ?? .balanced
+        autoPlayNextEpisode = (try? c.decode(Bool.self, forKey: .autoPlayNextEpisode)) ?? true
         autoRefreshEPGHours = (try? c.decode(Int.self, forKey: .autoRefreshEPGHours)) ?? 12
         autoFallbackToExternalPlayer = (try? c.decode(Bool.self, forKey: .autoFallbackToExternalPlayer)) ?? false
         showChannelNumbers = (try? c.decode(Bool.self, forKey: .showChannelNumbers)) ?? true
     }
+}
+
+struct UserPlaylist: Identifiable, Codable, Sendable, Equatable, Hashable {
+    var id: UUID = UUID()
+    var name: String
+    var items: [PlayableItem] = []
+    var createdAt: Date = Date()
+    var updatedAt: Date = Date()
 }
 
 struct CachedCatalog: Codable, Sendable {
@@ -84,6 +316,7 @@ final class PersistenceStore {
 
     private var accountsURL: URL { baseDirectory.appendingPathComponent("accounts.json") }
     private var favoritesURL: URL { baseDirectory.appendingPathComponent("favorites.json") }
+    private var playlistsURL: URL { baseDirectory.appendingPathComponent("playlists.json") }
     private var historyURL: URL { baseDirectory.appendingPathComponent("history.json") }
     private var settingsURL: URL { baseDirectory.appendingPathComponent("settings.json") }
 
@@ -105,6 +338,14 @@ final class PersistenceStore {
 
     func saveFavoriteIDs(_ ids: Set<String>) {
         write(Array(ids).sorted(), to: favoritesURL)
+    }
+
+    func loadPlaylists() -> [UserPlaylist] {
+        read([UserPlaylist].self, from: playlistsURL) ?? []
+    }
+
+    func savePlaylists(_ playlists: [UserPlaylist]) {
+        write(playlists, to: playlistsURL)
     }
 
     func loadHistory() -> [WatchHistoryEntry] {

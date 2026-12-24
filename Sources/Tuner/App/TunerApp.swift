@@ -14,6 +14,9 @@ struct TunerApp: App {
                 .onAppear {
                     NSApp.appearance = NSAppearance(named: .darkAqua)
                 }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+                    appState.playerEngine.flushProgress()
+                }
         }
         .windowStyle(.titleBar)
         .windowToolbarStyle(.unified)
@@ -37,6 +40,12 @@ struct TunerApp: App {
                     appState.playerEngine.togglePlayPause()
                 }
                 .keyboardShortcut(.space, modifiers: [])
+
+                Button("Stop Playback") {
+                    appState.stopPlayback()
+                }
+                .keyboardShortcut(".", modifiers: .command)
+                .disabled(appState.playerEngine.currentItem == nil)
 
                 Button(appState.playerEngine.isMuted ? "Unmute" : "Mute") {
                     appState.playerEngine.toggleMute()
@@ -72,8 +81,8 @@ struct TunerApp: App {
                 }
                 .keyboardShortcut("p", modifiers: .command)
 
-                Button("Toggle Fullscreen") {
-                    NSApp.keyWindow?.toggleFullScreen(nil)
+                Button(appState.isPlayerFullscreen ? "Exit Video Fullscreen" : "Video Fullscreen") {
+                    appState.togglePlayerFullscreen()
                 }
                 .keyboardShortcut("f", modifiers: [])
 
@@ -103,8 +112,10 @@ struct TunerApp: App {
                     .keyboardShortcut("4", modifiers: .command)
                 Button("Favorites") { appState.selectedSection = .favorites }
                     .keyboardShortcut("5", modifiers: .command)
-                Button("Accounts") { appState.selectedSection = .accounts }
+                Button("Playlists") { appState.selectedSection = .playlists }
                     .keyboardShortcut("6", modifiers: .command)
+                Button("Accounts") { appState.selectedSection = .accounts }
+                    .keyboardShortcut("7", modifiers: .command)
             }
         }
 

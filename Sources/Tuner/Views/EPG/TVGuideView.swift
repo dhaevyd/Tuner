@@ -142,6 +142,11 @@ struct TVGuideView: View {
                 .font(.system(size: 12, weight: .medium))
                 .lineLimit(2)
             Spacer(minLength: 0)
+            if state.isFavorite(channel.id) {
+                Image(systemName: "star.fill")
+                    .font(.system(size: 9))
+                    .foregroundStyle(.yellow)
+            }
         }
         .padding(.horizontal, 10)
         .frame(width: channelColumnWidth, height: rowHeight)
@@ -150,6 +155,29 @@ struct TVGuideView: View {
         .onTapGesture {
             state.selectedSection = .liveTV
             state.playLiveChannel(channel)
+        }
+        .contextMenu {
+            Button {
+                state.selectedSection = .liveTV
+                state.playLiveChannel(channel)
+            } label: {
+                Label("Watch Live", systemImage: "play.fill")
+            }
+            Button {
+                state.openInExternalPlayer(channel.asPlayableItem())
+            } label: {
+                Label("Open in External Player", systemImage: "arrow.up.right.square")
+            }
+            Divider()
+            Button {
+                state.toggleFavorite(channel.id)
+            } label: {
+                Label(
+                    state.isFavorite(channel.id) ? "Remove from Favorites" : "Add to Favorites",
+                    systemImage: state.isFavorite(channel.id) ? "star.slash" : "star"
+                )
+            }
+            PlaylistContextMenu(item: channel.asPlayableItem())
         }
     }
 

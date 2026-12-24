@@ -60,6 +60,26 @@ struct SettingsView: View {
                     }
                 }
 
+                Picker(
+                    "Stream Buffer Profile",
+                    selection: Binding(
+                        get: { state.settings.bufferProfile },
+                        set: { value in state.updateSettings { $0.bufferProfile = value } }
+                    )
+                ) {
+                    ForEach(StreamBufferProfile.allCases) { profile in
+                        Text(profile.displayName).tag(profile)
+                    }
+                }
+
+                Toggle(
+                    "Auto-play next series episode",
+                    isOn: Binding(
+                        get: { state.settings.autoPlayNextEpisode },
+                        set: { value in state.updateSettings { $0.autoPlayNextEpisode = value } }
+                    )
+                )
+
                 Toggle(
                     "Show channel numbers",
                     isOn: Binding(
@@ -67,6 +87,24 @@ struct SettingsView: View {
                         set: { value in state.updateSettings { $0.showChannelNumbers = value } }
                     )
                 )
+            }
+
+            Section("Language & Content") {
+                Picker(
+                    "Preferred Language",
+                    selection: Binding(
+                        get: { state.settings.preferredLanguage },
+                        set: { value in state.updateSettings { $0.preferredLanguage = value } }
+                    )
+                ) {
+                    ForEach(PreferredLanguage.allCases) { language in
+                        Text(language.displayName).tag(language)
+                    }
+                }
+
+                Text("Pulls matching categories, channels, movies, series, and favorites to the top of every section.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             Section("External Player Handoff") {
@@ -120,18 +158,36 @@ struct SettingsView: View {
             Section("Keyboard Shortcuts") {
                 shortcutRow("Play / Pause", "Space")
                 shortcutRow("Mute / Unmute", "M")
-                shortcutRow("Fullscreen", "F")
+                shortcutRow("Video Fullscreen", "F / Esc")
                 shortcutRow("Previous / Next Channel", "↑ / ↓")
                 shortcutRow("Seek ±10s (VOD)", "← / →")
-                shortcutRow("Floating Mini-Player", "⌘P")
+                shortcutRow("Picture-in-Picture", "⌘P")
                 shortcutRow("Refresh Active Account", "⌘R")
                 shortcutRow("Add Account", "⌘N")
                 shortcutRow("Cycle Aspect Ratio", "⇧⌘A")
                 shortcutRow("Open in External Player", "⇧⌘O")
+                shortcutRow("Playlists", "⌘6")
+            }
+
+            Section("About") {
+                HStack {
+                    Text("Version")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(appVersionLabel)
+                        .font(.caption.monospaced())
+                }
             }
         }
         .formStyle(.grouped)
         .padding()
+    }
+
+    private var appVersionLabel: String {
+        let info = Bundle.main.infoDictionary
+        let short = info?["CFBundleShortVersionString"] as? String ?? "1.0.0"
+        let build = info?["CFBundleVersion"] as? String ?? "1"
+        return "\(short) (\(build))"
     }
 
     private func shortcutRow(_ label: String, _ key: String) -> some View {

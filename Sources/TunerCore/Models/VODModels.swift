@@ -220,7 +220,7 @@ public struct VODEpisode: Identifiable, Hashable, Codable, Sendable {
         String(format: "S%02dE%02d", seasonNumber, episodeNumber)
     }
 
-    public func asPlayableItem(seriesName: String, fallbackPoster: URL?) -> PlayableItem {
+    public func asPlayableItem(seriesName: String, fallbackPoster: URL?, seriesID: String? = nil) -> PlayableItem {
         PlayableItem(
             id: id,
             accountID: accountID,
@@ -230,7 +230,8 @@ public struct VODEpisode: Identifiable, Hashable, Codable, Sendable {
             artworkURL: thumbnailURL ?? fallbackPoster,
             kind: .series,
             userAgent: userAgent,
-            containerExtension: containerExtension
+            containerExtension: containerExtension,
+            parentID: seriesID
         )
     }
 }
@@ -259,6 +260,15 @@ public struct VODSeriesDetails: Sendable {
             return nil
         }
         return flat[idx + 1]
+    }
+
+    public func previousEpisode(before episode: VODEpisode) -> VODEpisode? {
+        let flat = allEpisodes
+        guard let idx = flat.firstIndex(where: { $0.id == episode.id }),
+              idx > 0 else {
+            return nil
+        }
+        return flat[idx - 1]
     }
 }
 
@@ -289,5 +299,13 @@ public struct WatchHistoryEntry: Identifiable, Hashable, Codable, Sendable {
 
     public var canResume: Bool {
         !item.isLive && playbackPosition >= 15 && (duration == 0 || progress < 0.94)
+    }
+
+    public var isFinished: Bool {
+        !item.isLive && duration > 0 && progress >= 0.94
+    }
+
+    public var remainingSeconds: TimeInterval {
+        max(0, duration - playbackPosition)
     }
 }

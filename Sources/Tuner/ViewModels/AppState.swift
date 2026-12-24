@@ -9,6 +9,8 @@ enum NavigationSection: Hashable, Identifiable {
     case movies
     case series
     case favorites
+    case playlists
+    case downloads
     case recents
     case accounts
     case settings
@@ -22,6 +24,8 @@ enum NavigationSection: Hashable, Identifiable {
         case .movies: return "Movies"
         case .series: return "Series"
         case .favorites: return "Favorites"
+        case .playlists: return "Playlists"
+        case .downloads: return "Downloads"
         case .recents: return "Recently Watched"
         case .accounts: return "Accounts"
         case .settings: return "Settings"
@@ -35,10 +39,23 @@ enum NavigationSection: Hashable, Identifiable {
         case .movies: return "film"
         case .series: return "rectangle.stack.badge.play"
         case .favorites: return "star.fill"
+        case .playlists: return "list.bullet.rectangle"
+        case .downloads: return "arrow.down.circle.fill"
         case .recents: return "clock.fill"
         case .accounts: return "server.rack"
         case .settings: return "gearshape"
         }
+    }
+}
+
+enum PlayerSurface: Int, Comparable, Sendable {
+    case inline = 0
+    case docked = 1
+    case fullscreen = 2
+    case miniPlayer = 3
+
+    static func < (lhs: PlayerSurface, rhs: PlayerSurface) -> Bool {
+        lhs.rawValue < rhs.rawValue
     }
 }
 
@@ -54,14 +71,30 @@ enum VODSortOrder: String, CaseIterable, Identifiable {
 @MainActor
 final class AppState {
     // Navigation & UI
-    var selectedSection: NavigationSection = .liveTV
+    var selectedSection: NavigationSection = .liveTV {
+        didSet {
+            guard selectedSection != oldValue else { return }
+            handleSectionChanged(from: oldValue, to: selectedSection)
+        }
+    }
     var selectedLiveCategoryID: String? = nil
     var selectedMovieCategoryID: String? = nil
     var selectedSeriesCategoryID: String? = nil
+    var isShowingMoviePlayer = false
+    var isShowingSeriesPlayer = false
+    var activeSeries: VODSeries?
+    var activeSeriesDetails: VODSeriesDetails?
+    var lastActiveEpisodeID: String?
     var searchQuery: String = ""
     var vodSortOrder: VODSortOrder = .recentlyAdded
     var isAddAccountSheetPresented = false
     var isMiniPlayerPresented = false
+    var isPlayerFullscreen = false
+    var isDockedPlayerDismissed = false
+    var didEnterNativeFullscreenForPlayer = false
+    var isNewPlaylistSheetPresented = false
+    var pendingPlaylistItem: PlayableItem?
+    var selectedPlaylistID: UUID?
     var isSearchFocused = false
     var bannerMessage: String?
     var errorMessage: String?
@@ -78,6 +111,7 @@ final class AppState {
     var epgDatabase: EPGDatabase = .empty
     var shortEPGByChannelID: [String: [EPGProgram]] = [:]
     var favoriteIDs: Set<String> = []
+    var playlists: [UserPlaylist] = []
     var history: [WatchHistoryEntry] = []
     var selectedLiveChannelID: String?
     var settings: AppSettings
@@ -90,6 +124,8 @@ final class AppState {
     // Subsystems
     let playerEngine = PlayerEngine()
     let miniPlayerController = MiniPlayerWindowController()
+    let fullscreenController = FullscreenPlayerWindowController()
+    let downloadManager = DownloadManager()
     private let store = PersistenceStore()
     private let xtreamClient = XtreamClient()
     private var epgSyncTask: Task<Void, Never>?
@@ -98,16 +134,65 @@ final class AppState {
         self.settings = store.loadSettings()
         self.accounts = store.loadAccounts()
         self.favoriteIDs = store.loadFavoriteIDs()
+        self.playlists = store.loadPlaylists()
+        self.selectedPlaylistID = playlists.first?.id
         self.history = store.loadHistory()
         self.activeAccountID = accounts.first(where: { $0.isEnabled })?.id ?? accounts.first?.id
 
         playerEngine.preferredBackend = settings.playbackBackend
+        playerEngine.bufferProfile = settings.bufferProfile
+        playerEngine.preferredLanguage = settings.preferredLanguage
         playerEngine.onProgressUpdate = { [weak self] item, position, duration in
             self?.recordProgress(for: item, position: position, duration: duration)
+        }
+        playerEngine.onPlaybackEnded = { [weak self] item in
+            self?.handlePlaybackEnded(for: item)
+        }
+        playerEngine.onRecordingSaved = { [weak self] url, title, channelName, duration in
+            guard let self else { return }
+            self.downloadManager.registerRecording(
+                fileURL: url,
+                title: title,
+                channelName: channelName,
+                durationSeconds: duration
+            )
+            self.bannerMessage = "Saved recording \"\(title)\" to Downloads & Recordings."
+        }
+
+        playerEngine.mediaSession.onPlay = { [weak self] in
+            self?.playerEngine.play()
+        }
+        playerEngine.mediaSession.onPause = { [weak self] in
+            self?.playerEngine.pause()
+        }
+        playerEngine.mediaSession.onTogglePlayPause = { [weak self] in
+            self?.playerEngine.togglePlayPause()
+        }
+        playerEngine.mediaSession.onNext = { [weak self] in
+            guard let self else { return }
+            if self.playerEngine.currentItem?.isLive == true {
+                self.stepLiveChannel(by: 1)
+            } else if let next = self.nextEpisodeForCurrentPlayback() {
+                self.playNextEpisode(next)
+            }
+        }
+        playerEngine.mediaSession.onPrevious = { [weak self] in
+            guard let self else { return }
+            if self.playerEngine.currentItem?.isLive == true {
+                self.stepLiveChannel(by: -1)
+            } else if let prev = self.previousEpisodeForCurrentPlayback() {
+                self.playNextEpisode(prev)
+            }
+        }
+        playerEngine.mediaSession.onSeek = { [weak self] seconds in
+            self?.playerEngine.seek(to: seconds)
         }
 
         miniPlayerController.onClose = { [weak self] in
             self?.isMiniPlayerPresented = false
+        }
+        fullscreenController.onClose = { [weak self] in
+            self?.isPlayerFullscreen = false
         }
 
         if let activeID = activeAccountID {
@@ -120,6 +205,24 @@ final class AppState {
     var activeAccount: XtreamAccount? {
         guard let activeAccountID else { return accounts.first }
         return accounts.first(where: { $0.id == activeAccountID })
+    }
+
+    var sortedLiveCategories: [CategoryItem] {
+        prioritizingPreferredLanguage(liveCategories) { lang, cat in
+            lang.matches(text: cat.name)
+        }
+    }
+
+    var sortedMovieCategories: [CategoryItem] {
+        prioritizingPreferredLanguage(movieCategories) { lang, cat in
+            lang.matches(text: cat.name)
+        }
+    }
+
+    var sortedSeriesCategories: [CategoryItem] {
+        prioritizingPreferredLanguage(seriesCategories) { lang, cat in
+            lang.matches(text: cat.name)
+        }
     }
 
     var filteredLiveChannels: [LiveChannel] {
@@ -138,15 +241,30 @@ final class AppState {
                 return false
             }
         }
-        return list
+        return prioritizingPreferredLanguage(list) { lang, ch in
+            lang.matches(name: ch.name, categoryName: ch.categoryName)
+        }
     }
 
     var favoriteLiveChannels: [LiveChannel] {
-        liveChannels.filter { favoriteIDs.contains($0.id) }
+        let favs = liveChannels.filter { favoriteIDs.contains($0.id) }
+        return prioritizingPreferredLanguage(favs) { lang, ch in
+            lang.matches(name: ch.name, categoryName: ch.categoryName)
+        }
     }
 
     var favoriteMovies: [VODMovie] {
-        movies.filter { favoriteIDs.contains($0.id) }
+        let favs = movies.filter { favoriteIDs.contains($0.id) }
+        return prioritizingPreferredLanguage(favs) { lang, movie in
+            lang.matches(name: movie.name, categoryName: movie.categoryName)
+        }
+    }
+
+    var favoriteSeries: [VODSeries] {
+        let favs = series.filter { favoriteIDs.contains($0.id) }
+        return prioritizingPreferredLanguage(favs) { lang, show in
+            lang.matches(name: show.name, categoryName: show.categoryName)
+        }
     }
 
     var filteredMovies: [VODMovie] {
@@ -168,7 +286,9 @@ final class AppState {
         case .name:
             list.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         }
-        return list
+        return prioritizingPreferredLanguage(list) { lang, movie in
+            lang.matches(name: movie.name, categoryName: movie.categoryName)
+        }
     }
 
     var filteredSeries: [VODSeries] {
@@ -190,7 +310,149 @@ final class AppState {
         case .name:
             list.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         }
-        return list
+        return prioritizingPreferredLanguage(list) { lang, show in
+            lang.matches(name: show.name, categoryName: show.categoryName)
+        }
+    }
+
+    private func prioritizingPreferredLanguage<T>(
+        _ items: [T],
+        matches: (PreferredLanguage, T) -> Bool
+    ) -> [T] {
+        let lang = settings.preferredLanguage
+        guard lang != .none, items.count > 1 else { return items }
+        var preferred: [T] = []
+        var others: [T] = []
+        preferred.reserveCapacity(items.count / 4)
+        others.reserveCapacity(items.count)
+        for item in items {
+            if matches(lang, item) {
+                preferred.append(item)
+            } else {
+                others.append(item)
+            }
+        }
+        return preferred + others
+    }
+
+    var activeItemHomeSection: NavigationSection? {
+        guard let item = playerEngine.currentItem else { return nil }
+        switch item.kind {
+        case .live, .catchup: return .liveTV
+        case .movie: return .movies
+        case .series: return .series
+        }
+    }
+
+    var activePlayerSurface: PlayerSurface? {
+        guard let item = playerEngine.currentItem else { return nil }
+        if isMiniPlayerPresented { return .miniPlayer }
+        if isPlayerFullscreen { return .fullscreen }
+        switch item.kind {
+        case .live, .catchup:
+            return selectedSection == .liveTV ? .inline : nil
+        case .movie:
+            return (selectedSection == .movies && isShowingMoviePlayer) ? .inline : nil
+        case .series:
+            return (selectedSection == .series && isShowingSeriesPlayer) ? .inline : nil
+        }
+    }
+
+    var shouldShowDockedPlayer: Bool {
+        false
+    }
+
+    private func handleSectionChanged(from oldSection: NavigationSection, to newSection: NavigationSection) {
+        guard let item = playerEngine.currentItem, let homeSection = activeItemHomeSection else { return }
+        if newSection == homeSection {
+            if homeSection == .movies { isShowingMoviePlayer = true }
+            if homeSection == .series { isShowingSeriesPlayer = true }
+            if isMiniPlayerPresented {
+                miniPlayerController.close()
+                isMiniPlayerPresented = false
+            }
+        } else if !isMiniPlayerPresented && !isPlayerFullscreen {
+            // Auto-pop playing video into floating PiP when leaving its section so audio is never orphaned.
+            miniPlayerController.show(appState: self)
+            isMiniPlayerPresented = true
+            _ = item
+        }
+    }
+
+    func returnToPlayingSection() {
+        guard let home = activeItemHomeSection else { return }
+        if isMiniPlayerPresented {
+            miniPlayerController.close()
+            isMiniPlayerPresented = false
+        }
+        if home == .movies { isShowingMoviePlayer = true }
+        if home == .series { isShowingSeriesPlayer = true }
+        selectedSection = home
+    }
+
+    func bestResumableEpisode(for seriesID: String) -> WatchHistoryEntry? {
+        history.first { $0.item.kind == .series && $0.item.parentID == seriesID && $0.canResume }
+    }
+
+    var continueWatchingMovies: [(movie: VODMovie, entry: WatchHistoryEntry)] {
+        let movieByID = Dictionary(uniqueKeysWithValues: movies.map { ($0.id, $0) })
+        return history.compactMap { entry in
+            guard entry.item.kind == .movie, entry.canResume, let movie = movieByID[entry.item.id] else {
+                return nil
+            }
+            return (movie, entry)
+        }
+    }
+
+    var continueWatchingEpisodes: [(series: VODSeries?, entry: WatchHistoryEntry)] {
+        let seriesByID = Dictionary(uniqueKeysWithValues: series.map { ($0.id, $0) })
+        var seenSeries = Set<String>()
+        return history.compactMap { entry in
+            guard entry.item.kind == .series, entry.canResume else { return nil }
+            let key = entry.item.parentID ?? entry.item.id
+            guard seenSeries.insert(key).inserted else { return nil }
+            let show = entry.item.parentID.flatMap { seriesByID[$0] }
+            return (show, entry)
+        }
+    }
+
+    func nextEpisodeForCurrentPlayback() -> VODEpisode? {
+        guard let current = playerEngine.currentItem,
+              current.kind == .series,
+              let details = activeSeriesDetails,
+              let ep = details.allEpisodes.first(where: { $0.id == current.id }) else {
+            return nil
+        }
+        return details.nextEpisode(after: ep)
+    }
+
+    func previousEpisodeForCurrentPlayback() -> VODEpisode? {
+        guard let current = playerEngine.currentItem,
+              current.kind == .series,
+              let details = activeSeriesDetails,
+              let ep = details.allEpisodes.first(where: { $0.id == current.id }) else {
+            return nil
+        }
+        return details.previousEpisode(before: ep)
+    }
+
+    func playNextEpisode(_ episode: VODEpisode) {
+        guard let series = activeSeries else { return }
+        let item = episode.asPlayableItem(
+            seriesName: series.name,
+            fallbackPoster: series.coverURL,
+            seriesID: series.id
+        )
+        playItem(item, resume: false)
+    }
+
+    private func handlePlaybackEnded(for item: PlayableItem) {
+        guard settings.autoPlayNextEpisode,
+              item.kind == .series,
+              let next = nextEpisodeForCurrentPlayback() else {
+            return
+        }
+        playNextEpisode(next)
     }
 
     var selectedLiveChannel: LiveChannel? {
@@ -478,12 +740,23 @@ final class AppState {
 
     func playLiveChannel(_ channel: LiveChannel) {
         selectedLiveChannelID = channel.id
+        isDockedPlayerDismissed = false
+        isShowingMoviePlayer = false
+        isShowingSeriesPlayer = false
+        if isMiniPlayerPresented && selectedSection != .liveTV {
+            miniPlayerController.close()
+            isMiniPlayerPresented = false
+        }
         let item = channel.asPlayableItem()
         if settings.autoFallbackToExternalPlayer && item.isLikelyUnsupportedByAVPlayer {
             openInExternalPlayer(item)
             return
         }
+        if selectedSection != .liveTV {
+            selectedSection = .liveTV
+        }
         playerEngine.play(item: item, backend: settings.playbackBackend)
+        miniPlayerController.updateTitle(item.title)
         recordHistory(for: item)
         Task { _ = await loadShortEPG(for: channel) }
     }
@@ -522,7 +795,9 @@ final class AppState {
             liveChannel: channel
         )
         selectedSection = .liveTV
+        isDockedPlayerDismissed = false
         playerEngine.play(item: item, backend: settings.playbackBackend)
+        miniPlayerController.updateTitle(item.title)
         recordHistory(for: item)
     }
 
@@ -531,9 +806,101 @@ final class AppState {
             openInExternalPlayer(item)
             return
         }
+        isDockedPlayerDismissed = false
+        // Close any old PiP from another section when starting a new title in its own section.
+        if isMiniPlayerPresented {
+            miniPlayerController.close()
+            isMiniPlayerPresented = false
+        }
+        switch item.kind {
+        case .live, .catchup:
+            isShowingMoviePlayer = false
+            isShowingSeriesPlayer = false
+            selectedSection = .liveTV
+        case .movie:
+            isShowingSeriesPlayer = false
+            isShowingMoviePlayer = true
+            selectedSection = .movies
+        case .series:
+            isShowingMoviePlayer = false
+            isShowingSeriesPlayer = true
+            selectedSection = .series
+            lastActiveEpisodeID = item.id
+            if let sid = item.parentID, let match = series.first(where: { $0.id == sid }) {
+                if activeSeries?.id != match.id {
+                    activeSeries = match
+                    activeSeriesDetails = nil
+                }
+            }
+        }
         let resumePos = resume ? historyEntry(for: item.id).flatMap { $0.canResume ? $0.playbackPosition : nil } : nil
-        playerEngine.play(item: item, backend: settings.playbackBackend, resumeAt: resumePos)
+        // Prefer local offline copy if this movie/episode was downloaded.
+        let effectiveItem: PlayableItem
+        if !item.isLive, let localURL = downloadManager.completedLocalURL(for: item.id) {
+            effectiveItem = PlayableItem(
+                id: item.id,
+                accountID: item.accountID,
+                title: item.title,
+                subtitle: item.subtitle,
+                streamURL: localURL,
+                artworkURL: item.artworkURL,
+                kind: item.kind,
+                userAgent: nil,
+                containerExtension: item.containerExtension,
+                parentID: item.parentID
+            )
+        } else {
+            effectiveItem = item
+        }
+        playerEngine.play(item: effectiveItem, backend: settings.playbackBackend, resumeAt: resumePos)
+        miniPlayerController.updateTitle(item.title)
         recordHistory(for: item)
+    }
+
+    func startLiveRecording(limit: RecordingLimit) {
+        guard let item = playerEngine.currentItem, item.isLive else { return }
+        if playerEngine.activeBackend != .vlc {
+            errorMessage = "Live TV recording requires the VLCKit playback engine (Settings → Playback Engine)."
+            return
+        }
+        let channelName = item.liveChannel?.name ?? item.title
+        let title: String
+        if let ch = item.liveChannel, let now = nowNext(for: ch).now {
+            title = "\(channelName) · \(now.title)"
+        } else {
+            title = channelName
+        }
+        playerEngine.startRecording(
+            toDirectory: downloadManager.recordingsDirectory,
+            title: title,
+            channelName: channelName,
+            limitSeconds: limit.seconds
+        )
+        bannerMessage = "Recording \(channelName) (\(limit.label))."
+    }
+
+    func playLocalRecording(_ recording: RecordingEntry) {
+        guard let url = recording.localFileURL else {
+            errorMessage = "Recording file not found on disk."
+            return
+        }
+        let item = PlayableItem(
+            id: "rec-\(recording.id.uuidString)",
+            accountID: activeAccountID ?? UUID(),
+            title: recording.title,
+            subtitle: "Recorded · \(recording.channelName)",
+            streamURL: url,
+            artworkURL: nil,
+            kind: .movie,
+            containerExtension: url.pathExtension
+        )
+        playItem(item, resume: true)
+    }
+
+    func closeInlineVODPlayer() {
+        stopPlayback()
+        isShowingMoviePlayer = false
+        isShowingSeriesPlayer = false
     }
 
     func stepLiveChannel(by delta: Int) {
@@ -615,12 +982,67 @@ final class AppState {
             miniPlayerController.close()
             isMiniPlayerPresented = false
         } else {
+            if isPlayerFullscreen {
+                exitPlayerFullscreen()
+            }
+            isDockedPlayerDismissed = false
             miniPlayerController.show(appState: self)
             isMiniPlayerPresented = true
         }
     }
 
-    // MARK: - Favorites & History
+    func togglePlayerFullscreen() {
+        if isPlayerFullscreen {
+            exitPlayerFullscreen()
+        } else {
+            enterPlayerFullscreen()
+        }
+    }
+
+    func enterPlayerFullscreen() {
+        guard playerEngine.currentItem != nil else { return }
+        if isMiniPlayerPresented {
+            miniPlayerController.close()
+            isMiniPlayerPresented = false
+        }
+        isPlayerFullscreen = true
+        didEnterNativeFullscreenForPlayer = false
+        fullscreenController.show(appState: self, onScreen: mainAppWindow()?.screen)
+    }
+
+    func exitPlayerFullscreen() {
+        guard isPlayerFullscreen || fullscreenController.isVisible else { return }
+        isPlayerFullscreen = false
+        didEnterNativeFullscreenForPlayer = false
+        fullscreenController.close()
+    }
+
+    func handleWindowWillExitFullScreen() {
+        if isPlayerFullscreen {
+            exitPlayerFullscreen()
+        }
+        didEnterNativeFullscreenForPlayer = false
+    }
+
+    func stopPlayback() {
+        if isPlayerFullscreen {
+            exitPlayerFullscreen()
+        }
+        if isMiniPlayerPresented {
+            miniPlayerController.close()
+            isMiniPlayerPresented = false
+        }
+        isDockedPlayerDismissed = false
+        isShowingMoviePlayer = false
+        isShowingSeriesPlayer = false
+        playerEngine.stop()
+    }
+
+    private func mainAppWindow() -> NSWindow? {
+        NSApp.windows.first { !($0 is NSPanel) && $0.canBecomeMain }
+    }
+
+    // MARK: - Favorites, Playlists & History
 
     func isFavorite(_ id: String) -> Bool {
         favoriteIDs.contains(id)
@@ -635,6 +1057,67 @@ final class AppState {
         store.saveFavoriteIDs(favoriteIDs)
     }
 
+    @discardableResult
+    func createPlaylist(name: String, initialItem: PlayableItem? = nil) -> UserPlaylist {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        var playlist = UserPlaylist(name: trimmed.isEmpty ? "New Playlist" : trimmed)
+        if let initialItem {
+            playlist.items = [initialItem]
+        }
+        playlists.append(playlist)
+        selectedPlaylistID = playlist.id
+        store.savePlaylists(playlists)
+        bannerMessage = initialItem != nil
+            ? "Created \"\(playlist.name)\" and added \(initialItem!.title)."
+            : "Created playlist \"\(playlist.name)\"."
+        return playlist
+    }
+
+    func renamePlaylist(_ id: UUID, to name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let idx = playlists.firstIndex(where: { $0.id == id }) else { return }
+        playlists[idx].name = trimmed
+        playlists[idx].updatedAt = Date()
+        store.savePlaylists(playlists)
+    }
+
+    func deletePlaylist(_ id: UUID) {
+        playlists.removeAll { $0.id == id }
+        if selectedPlaylistID == id {
+            selectedPlaylistID = playlists.first?.id
+        }
+        store.savePlaylists(playlists)
+    }
+
+    func isItem(_ itemID: String, inPlaylist playlistID: UUID) -> Bool {
+        playlists.first(where: { $0.id == playlistID })?.items.contains(where: { $0.id == itemID }) ?? false
+    }
+
+    func toggleItem(_ item: PlayableItem, inPlaylist playlistID: UUID) {
+        guard let idx = playlists.firstIndex(where: { $0.id == playlistID }) else { return }
+        if let existingIdx = playlists[idx].items.firstIndex(where: { $0.id == item.id }) {
+            playlists[idx].items.remove(at: existingIdx)
+            bannerMessage = "Removed \(item.title) from \"\(playlists[idx].name)\"."
+        } else {
+            playlists[idx].items.append(item)
+            bannerMessage = "Added \(item.title) to \"\(playlists[idx].name)\"."
+        }
+        playlists[idx].updatedAt = Date()
+        store.savePlaylists(playlists)
+    }
+
+    func removeItem(id itemID: String, fromPlaylist playlistID: UUID) {
+        guard let idx = playlists.firstIndex(where: { $0.id == playlistID }) else { return }
+        playlists[idx].items.removeAll { $0.id == itemID }
+        playlists[idx].updatedAt = Date()
+        store.savePlaylists(playlists)
+    }
+
+    func promptNewPlaylist(with item: PlayableItem? = nil) {
+        pendingPlaylistItem = item
+        isNewPlaylistSheetPresented = true
+    }
+
     func historyEntry(for itemID: String) -> WatchHistoryEntry? {
         history.first(where: { $0.id == itemID })
     }
@@ -647,6 +1130,9 @@ final class AppState {
     func updateSettings(_ mutate: (inout AppSettings) -> Void) {
         mutate(&settings)
         playerEngine.preferredBackend = settings.playbackBackend
+        playerEngine.bufferProfile = settings.bufferProfile
+        playerEngine.preferredLanguage = settings.preferredLanguage
+        playerEngine.applyPreferredAudioTrackIfNeeded()
         store.saveSettings(settings)
     }
 
