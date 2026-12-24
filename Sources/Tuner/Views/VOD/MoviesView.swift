@@ -7,10 +7,24 @@ struct MoviesView: View {
     private let columns = [
         GridItem(.adaptive(minimum: 150, maximum: 190), spacing: 18)
     ]
+    @State private var scrollID: String?
+
+    private var isShowingPlayer: Bool {
+        state.isShowingMoviePlayer && state.playerEngine.currentItem?.kind == .movie
+    }
+
+    private var gridFilterKey: String {
+        "\(state.selectedMovieCategoryID ?? "")|\(state.moviesFilterQuery)|\(state.moviesSortOrder.rawValue)"
+    }
 
     var body: some View {
-        VStack(spacing: 0) {
-            if state.isShowingMoviePlayer && state.playerEngine.currentItem?.kind == .movie {
+        ZStack {
+            gridContent
+                .opacity(isShowingPlayer ? 0 : 1)
+                .allowsHitTesting(!isShowingPlayer)
+                .accessibilityHidden(isShowingPlayer)
+
+            if isShowingPlayer {
                 HSplitView {
                     movieListPane
                         .frame(minWidth: 270, idealWidth: 320, maxWidth: 420)
@@ -18,66 +32,12 @@ struct MoviesView: View {
                     PlayerStageView(isCompact: false, surface: .inline)
                         .frame(minWidth: 520, maxWidth: .infinity, maxHeight: .infinity)
                 }
-            } else {
-                HStack {
-                    Text(headerTitle)
-                        .font(.title3.weight(.semibold))
-                    Text("\(state.filteredMovies.count)")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Picker("Sort", selection: moviesSortBinding) {
-                        ForEach(VODSortOrder.allCases) { order in
-                            Text(order.rawValue).tag(order)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(width: 210)
-                }
-                .padding(.horizontal, 20)
-                .padding(.vertical, 12)
-
-                Divider()
-
-                if state.filteredMovies.isEmpty {
-                    switch state.catalogSectionState(for: .movies) {
-                    case .loading:
-                        CatalogSkeletonGrid(columns: columns)
-                    case .failed(let message):
-                        EmptyStateView(
-                            systemImage: "exclamationmark.triangle",
-                            title: "Couldn't Load Movies",
-                            message: message,
-                            actionTitle: "Retry",
-                            action: { Task { await state.syncActiveAccount(includeEPG: false) } }
-                        )
-                    case .ready, .empty:
-                        EmptyStateView(
-                            systemImage: "film",
-                            title: state.movies.isEmpty ? "No Movies Found" : "No Matching Movies",
-                            message: state.movies.isEmpty
-                                ? "Refresh your Xtream account to load VOD movies."
-                                : "Try a different search or category."
-                        )
-                    }
-                } else {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 20) {
-                            MoviesContinueWatchingSection()
-
-                            LazyVGrid(columns: columns, spacing: 22) {
-                                ForEach(state.filteredMovies) { movie in
-                                    MovieCard(movie: movie)
-                                        .onTapGesture { state.selectedMovie = movie }
-                                }
-                            }
-                            .scrollTargetLayout()
-                        }
-                        .padding(20)
-                    }
-                    .scrollPosition(id: moviesScrollPositionBinding)
-                }
             }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onChange(of: gridFilterKey) { _, _ in
+            scrollID = nil
+            state.moviesScrollAnchorID = nil
         }
         .overlay {
             if let movie = state.selectedMovie {
@@ -104,17 +64,98 @@ struct MoviesView: View {
         .animation(.easeInOut(duration: 0.16), value: state.selectedMovie?.id)
     }
 
+    @ViewBuilder
+    private var gridContent: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(headerTitle)
+                    .font(.title3.weight(.semibold))
+                Text("\(state.filteredMovies.count)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Picker("Sort", selection: moviesSortBinding) {
+                    ForEach(VODSortOrder.allCases) { order in
+                        Text(order.rawValue).tag(order)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 210)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+
+            Divider()
+
+            if state.filteredMovies.isEmpty {
+                switch state.catalogSectionState(for: .movies) {
+                case .loading:
+                    CatalogSkeletonGrid(columns: columns)
+                case .failed(let message):
+                    EmptyStateView(
+                        systemImage: "exclamationmark.triangle",
+                        title: "Couldn't Load Movies",
+                        message: message,
+                        actionTitle: "Retry",
+                        action: { Task { await state.syncActiveAccount(includeEPG: false) } }
+                    )
+                case .ready, .empty:
+                    EmptyStateView(
+                        systemImage: "film",
+                        title: state.movies.isEmpty ? "No Movies Found" : "No Matching Movies",
+                        message: state.movies.isEmpty
+                            ? "Refresh your Xtream account to load VOD movies."
+                            : "Try a different search or category.",
+                        actionTitle: state.movies.isEmpty ? "Sync Now" : nil,
+                        action: state.movies.isEmpty ? { Task { await state.syncActiveAccount() } } : nil
+                    )
+                }
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 20) {
+                            MoviesContinueWatchingSection()
+
+                            LazyVGrid(columns: columns, spacing: 22) {
+                                ForEach(state.filteredMovies) { movie in
+                                    MovieCard(movie: movie)
+                                        .id(movie.id)
+                                        .onTapGesture { state.selectedMovie = movie }
+                                }
+                            }
+                            .scrollTargetLayout()
+                        }
+                        .padding(20)
+                    }
+                    .scrollPosition(id: $scrollID)
+                    .onAppear {
+                        restoreScrollPosition(proxy: proxy)
+                    }
+                    .onChange(of: scrollID) { _, newValue in
+                        if state.moviesScrollAnchorID != newValue {
+                            state.moviesScrollAnchorID = newValue
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func restoreScrollPosition(proxy: ScrollViewProxy) {
+        guard let target = scrollID ?? state.moviesScrollAnchorID else { return }
+        // Wait for the lazy grid to lay out before asking ScrollViewReader to jump.
+        DispatchQueue.main.async {
+            proxy.scrollTo(target, anchor: .top)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+            proxy.scrollTo(target, anchor: .top)
+        }
+    }
+
     private var moviesSortBinding: Binding<VODSortOrder> {
         Binding(
             get: { state.moviesSortOrder },
             set: { state.moviesSortOrder = $0 }
-        )
-    }
-
-    private var moviesScrollPositionBinding: Binding<String?> {
-        Binding(
-            get: { state.moviesScrollAnchorID },
-            set: { state.moviesScrollAnchorID = $0 }
         )
     }
 
@@ -626,6 +667,9 @@ struct MovieDetailSheet: View {
         }
         .frame(width: 680, height: 420)
         .task(id: movie.id) {
+            isLoading = true
+            details = nil
+            expectedDownloadBytes = nil
             let shouldProbeSize = state.shouldProbeExpectedSize(for: movie.accountID)
             let probeTask: Task<Int64?, Never>? = shouldProbeSize
                 ? Task { await state.downloadManager.probeExpectedSize(for: movie.asPlayableItem()) }

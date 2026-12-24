@@ -92,6 +92,9 @@ struct LiveTVView: View {
                     .onAppear {
                         scrollToSelectedChannel(proxy: proxy)
                     }
+                    .onChange(of: state.selectedLiveChannelID) { _, _ in
+                        scrollToSelectedChannel(proxy: proxy)
+                    }
                 }
             }
         }

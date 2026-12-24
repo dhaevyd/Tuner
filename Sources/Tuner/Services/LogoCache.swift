@@ -112,6 +112,12 @@ actor AsyncSemaphore {
     }
 }
 
+private enum ImageFetchOutcome: Sendable {
+    case data(Data)
+    case failed
+    case cancelled
+}
+
 actor LogoCache {
     static let shared = LogoCache()
 
@@ -131,7 +137,8 @@ actor LogoCache {
 
     private struct InFlightDownload {
         let id: UUID
-        let task: Task<Data?, Never>
+        let task: Task<ImageFetchOutcome, Never>
+        var waiters: Set<UUID>
     }
 
     init() {
@@ -175,8 +182,15 @@ actor LogoCache {
             return ImageFetchResult(image: image, fromMemory: false)
         }
 
-        guard let data = await fetchData(for: url) else {
-            markFailed(url)
+        let outcome = await fetchData(for: url)
+        let data: Data
+        switch outcome {
+        case .data(let fetched):
+            data = fetched
+        case .failed:
+            if !Task.isCancelled { markFailed(url) }
+            return nil
+        case .cancelled:
             return nil
         }
         guard !Task.isCancelled else { return nil }
@@ -185,7 +199,7 @@ actor LogoCache {
             return ImageFetchResult(image: cached, fromMemory: true)
         }
         guard let image = await Self.decodeAsync(data: data, maxPixelSize: maxPixelSize) else {
-            markFailed(url)
+            if !Task.isCancelled { markFailed(url) }
             return nil
         }
         guard !Task.isCancelled else { return nil }
@@ -211,51 +225,100 @@ actor LogoCache {
 
     // MARK: - Network
 
-    private func fetchData(for url: URL) async -> Data? {
-        if let existing = inFlightDownloads[url] {
-            return await existing.task.value
-        }
+    private func fetchData(for url: URL) async -> ImageFetchOutcome {
+        if Task.isCancelled { return .cancelled }
+        let waiterID = UUID()
+        let download: InFlightDownload
 
-        let id = UUID()
-        let diskURL = diskPath(for: url)
-        let gate = downloadGate
-        let session = self.session
-        let userAgent = Self.browserUserAgent
-        let task: Task<Data?, Never> = Task.detached(priority: .userInitiated) { [weak self] in
-            do {
-                try await gate.acquire()
-            } catch {
-                return nil
-            }
-
-            var result: Data?
-            var request = URLRequest(url: url)
-            request.timeoutInterval = 12
-            request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-            if let (data, response) = try? await session.data(for: request),
-               let http = response as? HTTPURLResponse,
-               (200...299).contains(http.statusCode),
-               !data.isEmpty {
-                result = data
-                let fm = FileManager.default
-                try? fm.createDirectory(
-                    at: diskURL.deletingLastPathComponent(),
-                    withIntermediateDirectories: true
-                )
-                if (try? data.write(to: diskURL, options: .atomic)) != nil {
-                    await self?.noteDiskWrite()
+        if var existing = inFlightDownloads[url] {
+            existing.waiters.insert(waiterID)
+            inFlightDownloads[url] = existing
+            download = existing
+        } else {
+            let id = UUID()
+            let diskURL = diskPath(for: url)
+            let gate = downloadGate
+            let session = self.session
+            let userAgent = Self.browserUserAgent
+            let task: Task<ImageFetchOutcome, Never> = Task.detached(priority: .userInitiated) { [weak self] in
+                if Task.isCancelled { return .cancelled }
+                do {
+                    try await gate.acquire()
+                } catch {
+                    return .cancelled
                 }
+
+                var outcome: ImageFetchOutcome = .failed
+                if Task.isCancelled {
+                    outcome = .cancelled
+                } else {
+                    var request = URLRequest(url: url)
+                    request.timeoutInterval = 12
+                    request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+                    do {
+                        let (data, response) = try await session.data(for: request)
+                        if Task.isCancelled {
+                            outcome = .cancelled
+                        } else if let http = response as? HTTPURLResponse,
+                                  (200...299).contains(http.statusCode),
+                                  !data.isEmpty {
+                            let fm = FileManager.default
+                            try? fm.createDirectory(
+                                at: diskURL.deletingLastPathComponent(),
+                                withIntermediateDirectories: true
+                            )
+                            if (try? data.write(to: diskURL, options: .atomic)) != nil {
+                                await self?.noteDiskWrite()
+                            }
+                            outcome = .data(data)
+                        } else {
+                            outcome = .failed
+                        }
+                    } catch is CancellationError {
+                        outcome = .cancelled
+                    } catch {
+                        outcome = Task.isCancelled ? .cancelled : .failed
+                    }
+                }
+                await gate.release()
+                return outcome
             }
-            await gate.release()
-            return result
+
+            let entry = InFlightDownload(id: id, task: task, waiters: [waiterID])
+            inFlightDownloads[url] = entry
+            download = entry
         }
 
-        inFlightDownloads[url] = InFlightDownload(id: id, task: task)
-        let result = await task.value
-        if inFlightDownloads[url]?.id == id {
-            inFlightDownloads[url] = nil
+        let downloadID = download.id
+        let outcome = await withTaskCancellationHandler {
+            await download.task.value
+        } onCancel: { [weak self] in
+            Task { await self?.cancelWaiter(url: url, downloadID: downloadID, waiterID: waiterID) }
         }
-        return result
+        finishWaiter(url: url, downloadID: downloadID, waiterID: waiterID)
+        if Task.isCancelled { return .cancelled }
+        return outcome
+    }
+
+    private func finishWaiter(url: URL, downloadID: UUID, waiterID: UUID) {
+        guard var entry = inFlightDownloads[url], entry.id == downloadID else { return }
+        entry.waiters.remove(waiterID)
+        if entry.waiters.isEmpty {
+            inFlightDownloads[url] = nil
+        } else {
+            inFlightDownloads[url] = entry
+        }
+    }
+
+    private func cancelWaiter(url: URL, downloadID: UUID, waiterID: UUID) {
+        guard var entry = inFlightDownloads[url], entry.id == downloadID else { return }
+        entry.waiters.remove(waiterID)
+        if entry.waiters.isEmpty {
+            inFlightDownloads[url] = nil
+            entry.task.cancel()
+        } else {
+            inFlightDownloads[url] = entry
+        }
     }
 
     private func noteDiskWrite() {

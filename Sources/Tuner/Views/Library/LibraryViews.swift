@@ -380,12 +380,10 @@ struct FavoritesView: View {
                                     .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
                                     .contentShape(Rectangle())
                                     .onTapGesture {
-                                        state.selectedSection = .liveTV
                                         state.playLiveChannel(channel)
                                     }
                                     .contextMenu {
                                         Button {
-                                            state.selectedSection = .liveTV
                                             state.playLiveChannel(channel)
                                         } label: {
                                             Label("Play", systemImage: "play.fill")

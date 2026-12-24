@@ -65,59 +65,33 @@ enum PlaybackStatus: Equatable {
     case failed(String)
 }
 
-private final class CallbackGeneration: @unchecked Sendable {
-    private let lock = NSLock()
-    private var _value = 0
-
-    var value: Int {
-        get {
-            lock.lock()
-            defer { lock.unlock() }
-            return _value
-        }
-        set {
-            lock.lock()
-            _value = newValue
-            lock.unlock()
-        }
-    }
-}
-
+/// Delegate bridge created fresh for each playback attempt. The generation is fixed at
+/// creation time so a late callback from VLCKit's background thread can never be tagged with
+/// whatever attempt happens to be current when the callback is delivered.
 private final class VLCDelegateBridge: NSObject, VLCMediaPlayerDelegate {
-    private let lock = NSLock()
-    private var _generation = 0
+    let generation: Int
 
-    /// Thread-safe attempt generation. VLCKit callbacks arrive off the main actor; the engine
-    /// sets this when an attempt starts or stops and captures it when each callback fires.
-    var generation: Int {
-        get {
-            lock.lock()
-            defer { lock.unlock() }
-            return _generation
-        }
-        set {
-            lock.lock()
-            _generation = newValue
-            lock.unlock()
-        }
-    }
-
-    var onStateChanged: ((VLCMediaPlayerState, Int) -> Void)?
-    var onBufferingChanged: ((Float, Int) -> Void)?
-    var onLengthChanged: ((Int64, Int) -> Void)?
+    var onStateChanged: ((VLCMediaPlayerState) -> Void)?
+    var onBufferingChanged: ((Float) -> Void)?
+    var onLengthChanged: ((Int64) -> Void)?
     var onRecordingStarted: (() -> Void)?
     var onRecordingStopped: ((URL?) -> Void)?
 
+    init(generation: Int) {
+        self.generation = generation
+        super.init()
+    }
+
     func mediaPlayerStateChanged(_ newState: VLCMediaPlayerState) {
-        onStateChanged?(newState, generation)
+        onStateChanged?(newState)
     }
 
     func mediaPlayerBufferingChanged(_ progress: Float) {
-        onBufferingChanged?(progress, generation)
+        onBufferingChanged?(progress)
     }
 
     func mediaPlayerLengthChanged(_ length: Int64) {
-        onLengthChanged?(length, generation)
+        onLengthChanged?(length)
     }
 
     func mediaPlayerStartedRecording(_ player: VLCMediaPlayer) {
@@ -198,7 +172,6 @@ final class PlayerEngine {
     var selectedAudioTrackID: String?
     var selectedSubtitleTrackID: String?
     var diagnostics = StreamDiagnostics()
-    var showExternalFallbackSuggestion = false
     /// Final error detail shown after playback has failed.
     var lastErrorDetail: String?
     /// Transient in-progress text (retry, reconnect, waiting for network) shown under the spinner.
@@ -218,7 +191,8 @@ final class PlayerEngine {
 
     let mediaSession = MediaSessionController()
 
-    @ObservationIgnored private let vlcDelegateBridge = VLCDelegateBridge()
+    @ObservationIgnored private var vlcDelegateBridge: VLCDelegateBridge?
+    @ObservationIgnored private var retiredVLCDelegateBridges: [VLCDelegateBridge] = []
     @ObservationIgnored private var statusObservation: NSKeyValueObservation?
     @ObservationIgnored private var timeControlObservation: NSKeyValueObservation?
     @ObservationIgnored private nonisolated(unsafe) var endObserver: NSObjectProtocol?
@@ -232,21 +206,18 @@ final class PlayerEngine {
     @ObservationIgnored private var uaCandidates: [String?] = [nil]
     @ObservationIgnored private var uaAttemptIndex = 0
     @ObservationIgnored private var isAdvancingFallback = false
-    @ObservationIgnored private var probeTask: Task<Void, Never>?
-    @ObservationIgnored private var reconnectTask: Task<Void, Never>?
-    @ObservationIgnored private var watchdogTask: Task<Void, Never>?
-    @ObservationIgnored private var fallbackTask: Task<Void, Never>?
-    @ObservationIgnored private var startupBudgetTask: Task<Void, Never>?
-    @ObservationIgnored private var avStallTask: Task<Void, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var probeTask: Task<Void, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var reconnectTask: Task<Void, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var watchdogTask: Task<Void, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var fallbackTask: Task<Void, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var startupBudgetTask: Task<Void, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var avStallTask: Task<Void, Never>?
     @ObservationIgnored private var startupBudgetItemID: String?
     @ObservationIgnored private var currentVLCMedia: VLCMedia?
     @ObservationIgnored private var currentAVPlayerItem: AVPlayerItem?
-    @ObservationIgnored private var avNotificationObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private nonisolated(unsafe) var avNotificationObservers: [NSObjectProtocol] = []
     @ObservationIgnored private var activeVLCGeneration: Int?
     @ObservationIgnored private var nextVLCGeneration = 0
-    @ObservationIgnored private var activeAVGeneration: Int?
-    @ObservationIgnored private var nextAVGeneration = 0
-    @ObservationIgnored private let avGenerationBox = CallbackGeneration()
     @ObservationIgnored private let pathMonitor = NWPathMonitor()
     @ObservationIgnored private var isNetworkAvailable = true
     @ObservationIgnored private var isWaitingForNetwork = false
@@ -254,6 +225,10 @@ final class PlayerEngine {
     @ObservationIgnored private var wasLivePlayingBeforeSleep = false
     @ObservationIgnored private var vlcStallActive = false
     @ObservationIgnored private var vlcStallCount = 0
+    @ObservationIgnored private var vlcStallStartedDate: Date?
+    @ObservationIgnored private var vlcAttemptDidProgress = false
+    @ObservationIgnored private var hasObservedVLCTimeAdvance = false
+    @ObservationIgnored private var lastVLCDisplayedPictures: UInt64?
     @ObservationIgnored private var lastVLCPlaybackPosition: TimeInterval?
     @ObservationIgnored private var lastVLCAdvanceDate: Date = Date()
     @ObservationIgnored private var avStallDetected = false
@@ -263,11 +238,11 @@ final class PlayerEngine {
     @ObservationIgnored private var didPlayCurrentAttempt = false
     @ObservationIgnored private var reconnectAttempt = 0
     @ObservationIgnored private let maxReconnectAttempts = 4
-    @ObservationIgnored private var playingStableTask: Task<Void, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var playingStableTask: Task<Void, Never>?
     @ObservationIgnored private var attemptID = 0
     /// After a user seek, ignore engine time callbacks briefly so the scrubber doesn't jump back.
     @ObservationIgnored private var seekGraceUntil: Date = .distantPast
-    @ObservationIgnored private var recordingTimerTask: Task<Void, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var recordingTimerTask: Task<Void, Never>?
     @ObservationIgnored private var recordingChannelName: String = ""
 
     init() {
@@ -295,51 +270,9 @@ final class PlayerEngine {
             "--clock-jitter=0"
         ])
         self.vlcPlayer.drawable = videoView
-        self.vlcPlayer.delegate = vlcDelegateBridge
+        self.vlcPlayer.delegate = nil
         self.vlcPlayer.audio?.volume = Int32(volume * 100)
         self.vlcPlayer.videoFitMode = aspectRatio.vlcFitMode
-
-        vlcDelegateBridge.onStateChanged = { [weak self] newState, generation in
-            Task { @MainActor [weak self] in
-                guard let self, self.activeVLCGeneration == generation else { return }
-                self.handleVLCStateChange(newState)
-            }
-        }
-        vlcDelegateBridge.onBufferingChanged = { [weak self] progress, generation in
-            Task { @MainActor [weak self] in
-                guard let self, self.activeVLCGeneration == generation,
-                      self.activeBackend == .vlc, self.currentItem != nil else { return }
-                self.handleVLCBufferingChange(progress)
-            }
-        }
-        vlcDelegateBridge.onLengthChanged = { [weak self] length, generation in
-            Task { @MainActor [weak self] in
-                guard let self, self.activeVLCGeneration == generation,
-                      self.activeBackend == .vlc, let item = self.currentItem,
-                      !item.isLive, length > 0 else { return }
-                self.updateDuration(Double(length) / 1000)
-            }
-        }
-        vlcDelegateBridge.onRecordingStarted = { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.isRecording = true
-            }
-        }
-        vlcDelegateBridge.onRecordingStopped = { [weak self] url in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                let elapsed = self.recordingElapsedSeconds
-                let title = self.recordingTitle
-                let channel = self.recordingChannelName
-                self.recordingTimerTask?.cancel()
-                self.isRecording = false
-                self.recordingElapsedSeconds = 0
-                self.recordingLimitSeconds = nil
-                if let url {
-                    self.onRecordingSaved?(url, title, channel, elapsed)
-                }
-            }
-        }
 
         player.automaticallyWaitsToMinimizeStalling = true
         player.volume = volume
@@ -398,6 +331,11 @@ final class PlayerEngine {
         startupBudgetTask?.cancel()
         fallbackTask?.cancel()
         avStallTask?.cancel()
+        probeTask?.cancel()
+        reconnectTask?.cancel()
+        watchdogTask?.cancel()
+        playingStableTask?.cancel()
+        recordingTimerTask?.cancel()
         pathMonitor.cancel()
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
@@ -436,6 +374,7 @@ final class PlayerEngine {
         isWaitingForNetwork = false
         isReconnecting = false
         statusMessage = nil
+        lastErrorDetail = nil
         startStartupBudget(for: item)
         startCurrentAttempt(item: item)
     }
@@ -461,6 +400,7 @@ final class PlayerEngine {
         isWaitingForNetwork = false
         isReconnecting = false
         statusMessage = nil
+        lastErrorDetail = nil
         startStartupBudget(for: item)
         startCurrentAttempt(item: item)
     }
@@ -493,7 +433,6 @@ final class PlayerEngine {
         selectedAudioTrackID = nil
         selectedSubtitleTrackID = nil
         diagnostics = StreamDiagnostics()
-        showExternalFallbackSuggestion = false
         lastErrorDetail = nil
         statusMessage = nil
         activeURLLabel = "—"
@@ -502,9 +441,19 @@ final class PlayerEngine {
 
     func play() {
         guard let item = currentItem else { return }
-        if status == .ended {
+        switch status {
+        case .ended:
             restartFromBeginning(item)
             return
+        case .failed:
+            // A failed item has no loaded media; reload it instead of pretending to play.
+            reload()
+            return
+        case .idle, .loading, .buffering:
+            // Playback is already starting; never force `.playing` before the engine agrees.
+            return
+        case .playing, .paused:
+            break
         }
         if activeBackend == .vlc {
             vlcPlayer.play()
@@ -513,7 +462,7 @@ final class PlayerEngine {
             player.play()
             if playbackRate != 1.0 { player.rate = playbackRate }
         }
-        status = .playing
+        if status != .playing { status = .playing }
     }
 
     func pause() {
@@ -528,9 +477,17 @@ final class PlayerEngine {
 
     func togglePlayPause() {
         guard let item = currentItem else { return }
-        if status == .ended {
+        switch status {
+        case .ended:
             restartFromBeginning(item)
             return
+        case .failed:
+            reload()
+            return
+        case .idle, .loading, .buffering:
+            return
+        case .playing, .paused:
+            break
         }
         if activeBackend == .vlc {
             if vlcPlayer.isPlaying {
@@ -699,7 +656,16 @@ final class PlayerEngine {
 
     private func stopBothEngines() {
         invalidateVLCGeneration()
-        invalidateAVGeneration()
+        if let bridge = vlcDelegateBridge {
+            retiredVLCDelegateBridges.append(bridge)
+            if retiredVLCDelegateBridges.count > 3 {
+                retiredVLCDelegateBridges.removeFirst(retiredVLCDelegateBridges.count - 3)
+            }
+        }
+        // Replace the attempt bridge with an inert one so the previous attempt's queued
+        // callbacks can no longer match, while `recordingStoppedAt` is still delivered
+        // while a recording is being torn down.
+        installVLCDelegateBridge(generation: -1)
         cleanupAVObservers()
         probeTask?.cancel()
         reconnectTask?.cancel()
@@ -714,7 +680,11 @@ final class PlayerEngine {
         currentVLCMedia = nil
         currentAVPlayerItem = nil
         vlcStallActive = false
+        vlcStallStartedDate = nil
         avStallDetected = false
+        vlcAttemptDidProgress = false
+        hasObservedVLCTimeAdvance = false
+        lastVLCDisplayedPictures = nil
 
         player.pause()
         player.replaceCurrentItem(with: nil)
@@ -756,13 +726,17 @@ final class PlayerEngine {
         subtitleTracks = []
         selectedAudioTrackID = nil
         selectedSubtitleTrackID = nil
+        lastErrorDetail = nil
         diagnostics = StreamDiagnostics(uri: Self.redactedURLString(targetURL))
         activeURLLabel = Self.redactedURLString(targetURL)
         activeUserAgentLabel = chosenUA ?? (activeBackend == .vlc ? "libVLC Default" : "Native AVPlayer")
-        showExternalFallbackSuggestion = (activeBackend == .avPlayer && item.isLikelyUnsupportedByAVPlayer)
         didPlayCurrentAttempt = false
         vlcStallActive = false
+        vlcStallStartedDate = nil
         vlcStallCount = 0
+        vlcAttemptDidProgress = false
+        hasObservedVLCTimeAdvance = false
+        lastVLCDisplayedPictures = nil
         lastVLCPlaybackPosition = nil
         lastVLCAdvanceDate = Date()
         avStallDetected = false
@@ -778,24 +752,12 @@ final class PlayerEngine {
 
     private func activateCallbackGenerations() {
         nextVLCGeneration += 1
-        vlcDelegateBridge.generation = nextVLCGeneration
         activeVLCGeneration = nextVLCGeneration
-
-        nextAVGeneration += 1
-        avGenerationBox.value = nextAVGeneration
-        activeAVGeneration = nextAVGeneration
     }
 
     private func invalidateVLCGeneration() {
         activeVLCGeneration = nil
         nextVLCGeneration += 1
-        vlcDelegateBridge.generation = nextVLCGeneration
-    }
-
-    private func invalidateAVGeneration() {
-        activeAVGeneration = nil
-        nextAVGeneration += 1
-        avGenerationBox.value = nextAVGeneration
     }
 
     private func startStartupBudget(for item: PlayableItem) {
@@ -826,7 +788,6 @@ final class PlayerEngine {
         isWaitingForNetwork = false
         stopBothEngines()
         statusMessage = nil
-        showExternalFallbackSuggestion = true
         status = .failed("Timed out after 45 seconds — the server never started the stream.")
         let primaryURL = urlCandidates.first ?? item.streamURL
         runFailureProbe(for: item, url: primaryURL, userAgent: uaCandidates.first ?? nil)
@@ -857,6 +818,66 @@ final class PlayerEngine {
 
     // MARK: - VLCKit Playback
 
+    private func installVLCDelegateBridge(generation: Int) {
+        let bridge = VLCDelegateBridge(generation: generation)
+        bridge.onStateChanged = { [weak self] newState in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.activeVLCGeneration == generation,
+                      self.activeBackend == .vlc,
+                      let media = self.currentVLCMedia,
+                      self.vlcPlayer.media === media else { return }
+                self.handleVLCStateChange(newState)
+            }
+        }
+        bridge.onBufferingChanged = { [weak self] progress in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.activeVLCGeneration == generation,
+                      self.activeBackend == .vlc,
+                      self.currentItem != nil,
+                      let media = self.currentVLCMedia,
+                      self.vlcPlayer.media === media else { return }
+                self.handleVLCBufferingChange(progress)
+            }
+        }
+        bridge.onLengthChanged = { [weak self] length in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.activeVLCGeneration == generation,
+                      self.activeBackend == .vlc,
+                      let item = self.currentItem,
+                      !item.isLive,
+                      length > 0,
+                      let media = self.currentVLCMedia,
+                      self.vlcPlayer.media === media else { return }
+                self.updateDuration(Double(length) / 1000)
+            }
+        }
+        bridge.onRecordingStarted = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.isRecording = true
+            }
+        }
+        bridge.onRecordingStopped = { [weak self] url in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let elapsed = self.recordingElapsedSeconds
+                let title = self.recordingTitle
+                let channel = self.recordingChannelName
+                self.recordingTimerTask?.cancel()
+                self.isRecording = false
+                self.recordingElapsedSeconds = 0
+                self.recordingLimitSeconds = nil
+                if let url {
+                    self.onRecordingSaved?(url, title, channel, elapsed)
+                }
+            }
+        }
+        vlcDelegateBridge = bridge
+        vlcPlayer.delegate = bridge
+    }
+
     private func startVLCPlayback(item: PlayableItem, url: URL, userAgent: String?) {
         guard let media = VLCMedia(url: url) else {
             handleAttemptFailure(message: "VLCKit could not create media for URL.", allowFallback: true)
@@ -878,6 +899,7 @@ final class PlayerEngine {
         if (vlcPlayer.drawable as? VLCVideoView) !== vlcVideoView {
             vlcPlayer.drawable = vlcVideoView
         }
+        installVLCDelegateBridge(generation: activeVLCGeneration ?? 0)
         currentVLCMedia = media
         vlcPlayer.media = media
         vlcPlayer.audio?.isMuted = isMuted
@@ -888,34 +910,63 @@ final class PlayerEngine {
     }
 
     private func handleVLCBufferingChange(_ progress: Float) {
-        guard status != .paused, status != .idle, status != .ended,
+        guard activeBackend == .vlc,
+              currentItem != nil,
+              let media = currentVLCMedia,
+              vlcPlayer.media === media,
+              status != .paused, status != .idle, status != .ended,
               Date() >= seekGraceUntil else { return }
-        if progress < 1.0 {
-            if status == .playing && !vlcStallActive {
+        if case .failed = status { return }
+        vlcAttemptDidProgress = true
+
+        if progress >= 1.0 {
+            // VLCKit 4 signals buffering completion with 1.0. Restore playback if a
+            // buffering/stall state was active for an attempt that has already played.
+            if status == .buffering, vlcStallActive, didPlayCurrentAttempt {
+                vlcStallActive = false
+                vlcStallStartedDate = nil
+                lastVLCPlaybackPosition = nil
+                lastVLCAdvanceDate = Date()
+                status = .playing
+            }
+            return
+        }
+
+        if status == .playing {
+            if !vlcStallActive {
                 vlcStallActive = true
+                vlcStallStartedDate = Date()
                 vlcStallCount += 1
                 status = .buffering
-            } else if status != .playing && status != .buffering {
-                status = .buffering
             }
+        } else if status != .buffering {
+            status = .buffering
         }
     }
 
     private func handleVLCStateChange(_ newState: VLCMediaPlayerState) {
-        guard activeBackend == .vlc, let item = currentItem else { return }
+        guard activeBackend == .vlc,
+              !isWaitingForNetwork,
+              let item = currentItem else { return }
+        if case .failed = status { return }
         switch newState {
         case .opening:
+            if let media = currentVLCMedia, vlcPlayer.media === media {
+                vlcAttemptDidProgress = true
+            }
             if !didPlayCurrentAttempt && status != .loading {
                 status = .loading
             }
         case .playing:
             didPlayCurrentAttempt = true
+            vlcAttemptDidProgress = true
             isReconnecting = false
             lastErrorDetail = nil
             statusMessage = nil
             cancelStartupBudget()
             if status != .playing { status = .playing }
             vlcStallActive = false
+            vlcStallStartedDate = nil
             lastVLCAdvanceDate = Date()
             lastVLCPlaybackPosition = nil
             updateSeekable(!item.isLive && vlcPlayer.isSeekable)
@@ -934,6 +985,7 @@ final class PlayerEngine {
             }
         case .paused:
             vlcStallActive = false
+            vlcStallStartedDate = nil
             if status != .paused && status != .ended { status = .paused }
         case .error:
             if didPlayCurrentAttempt || isReconnecting {
@@ -944,11 +996,12 @@ final class PlayerEngine {
             handleAttemptFailure(message: "VLCKit could not play this stream.", allowFallback: true)
         case .stopped:
             guard !isAdvancingFallback, status != .idle else { return }
-            // Reject late `.stopped` callbacks for a previous media: verify the player's actual
-            // current state and media on the main actor instead of using a time window.
+            // Reject teardown callbacks from a previous media: require that this attempt's
+            // media already reported opening/playing/buffering before trusting `.stopped`.
             guard let media = currentVLCMedia,
                   vlcPlayer.media === media,
-                  vlcPlayer.state == .stopped else { return }
+                  vlcPlayer.state == .stopped,
+                  vlcAttemptDidProgress else { return }
             if didPlayCurrentAttempt || isReconnecting {
                 if item.isLive {
                     if !attemptReconnect(for: item, reason: "Live stream ended — reconnecting…") {
@@ -958,7 +1011,7 @@ final class PlayerEngine {
                 }
                 if didPlayCurrentAttempt {
                     // VOD / catch-up: either the title finished or the connection dropped mid-way.
-                    let nearEnd = duration > 0 && currentTime >= duration - 20
+                    let nearEnd = duration > 0 && currentTime >= max(duration * 0.9, duration - 20)
                     if nearEnd {
                         finishVODPlayback(item)
                         return
@@ -1000,6 +1053,13 @@ final class PlayerEngine {
         }
         currentResumeSeconds = nil
         vlcStallActive = false
+        vlcStallStartedDate = nil
+        avStallTask?.cancel()
+        avStallTask = nil
+        avStallDetected = false
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        isReconnecting = false
         statusMessage = nil
         status = .ended
         reportProgressIfNeeded(force: true)
@@ -1016,7 +1076,7 @@ final class PlayerEngine {
     }
 
     private func attemptReconnect(for item: PlayableItem, reason: String) -> Bool {
-        guard isNetworkAvailable else {
+        guard isNetworkAvailable || item.streamURL.isFileURL else {
             enterWaitingForNetwork()
             return true
         }
@@ -1038,7 +1098,7 @@ final class PlayerEngine {
             guard let self, !Task.isCancelled, self.attemptID == myAttempt,
                   self.currentItem?.id == item.id else { return }
             self.isAdvancingFallback = false
-            guard self.isNetworkAvailable else {
+            guard self.isNetworkAvailable || item.streamURL.isFileURL else {
                 self.enterWaitingForNetwork()
                 return
             }
@@ -1160,20 +1220,21 @@ final class PlayerEngine {
 
     private func handleAVStall(item: PlayableItem) {
         guard activeBackend == .avPlayer, currentItem?.id == item.id else { return }
-        guard didPlayCurrentAttempt else { return }
-        guard isNetworkAvailable else {
+        guard didPlayCurrentAttempt, status != .paused, status != .ended else { return }
+        guard isNetworkAvailable || item.streamURL.isFileURL else {
             enterWaitingForNetwork()
             return
         }
         avStallDetected = true
-        if status != .paused && status != .ended { status = .buffering }
+        status = .buffering
         avStallTask?.cancel()
         let myAttempt = attemptID
         avStallTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 3_500_000_000)
             guard let self, !Task.isCancelled, self.attemptID == myAttempt,
                   self.currentItem?.id == item.id, self.avStallDetected,
-                  self.player.timeControlStatus != .playing, self.status != .paused else { return }
+                  self.player.timeControlStatus != .playing,
+                  self.status == .buffering else { return }
             self.avStallDetected = false
             if !self.attemptReconnect(for: item, reason: "Stream interrupted — reconnecting…") {
                 self.failPlayback(message: "Playback stopped unexpectedly.", item: item)
@@ -1183,7 +1244,7 @@ final class PlayerEngine {
 
     private func handleAVFailedToPlayToEnd(item: PlayableItem, error: NSError?) {
         guard activeBackend == .avPlayer, currentItem?.id == item.id else { return }
-        if !isNetworkAvailable {
+        if !isNetworkAvailable && !item.streamURL.isFileURL {
             enterWaitingForNetwork()
             return
         }
@@ -1197,10 +1258,10 @@ final class PlayerEngine {
         }
     }
 
-    private func failPlayback(message: String, item: PlayableItem) {
+    private func failPlayback(message: String, item: PlayableItem, detail: String? = nil) {
+        if let detail { lastErrorDetail = detail }
         statusMessage = nil
         status = .failed(message)
-        showExternalFallbackSuggestion = true
         let primaryURL = urlCandidates.first ?? item.streamURL
         runFailureProbe(for: item, url: primaryURL, userAgent: uaCandidates.first ?? nil)
     }
@@ -1231,8 +1292,8 @@ final class PlayerEngine {
                 }
                 let myAttempt = attemptID
                 Task { [weak self] in
-                    guard let self, self.attemptID == myAttempt else { return }
-                    await self.loadAVMediaTracks(for: playerItem)
+                    guard let self else { return }
+                    await self.loadAVMediaTracks(for: playerItem, attempt: myAttempt)
                 }
             }
             if player.rate > 0 {
@@ -1240,24 +1301,27 @@ final class PlayerEngine {
             }
 
         case .failed:
+            let detail: String?
+            if let logStatus, logStatus != 0 {
+                detail = "HTTP \(logStatus)\(logComment.map { " · \($0)" } ?? "") (UA: \(activeUserAgentLabel))"
+            } else if let err = error {
+                detail = "\(err.domain) (\(err.code)) · UA: \(activeUserAgentLabel)"
+            } else {
+                detail = nil
+            }
             if didPlayCurrentAttempt || isReconnecting {
-                if !isNetworkAvailable {
+                if !isNetworkAvailable && !item.streamURL.isFileURL {
                     enterWaitingForNetwork()
                     return
                 }
                 let reason = item.isLive ? "Stream interrupted — reconnecting…" : "Connection dropped — resuming…"
                 if attemptReconnect(for: item, reason: reason) { return }
                 let msg = error?.localizedDescription ?? "Playback stopped unexpectedly."
-                failPlayback(message: msg, item: item)
+                failPlayback(message: msg, item: item, detail: detail)
                 return
             }
             let msg = error?.localizedDescription ?? "Unable to play this stream with AVPlayer."
-            if let logStatus, logStatus != 0 {
-                lastErrorDetail = "HTTP \(logStatus)\(logComment.map { " · \($0)" } ?? "") (UA: \(activeUserAgentLabel))"
-            } else if let err = error {
-                lastErrorDetail = "\(err.domain) (\(err.code)) · UA: \(activeUserAgentLabel)"
-            }
-            handleAttemptFailure(message: msg, allowFallback: true)
+            handleAttemptFailure(message: msg, allowFallback: true, detail: detail)
 
         case .unknown:
             if status != .loading { status = .loading }
@@ -1268,6 +1332,7 @@ final class PlayerEngine {
     }
 
     private func markAVPlaybackStarted() {
+        guard !isWaitingForNetwork else { return }
         didPlayCurrentAttempt = true
         isReconnecting = false
         lastErrorDetail = nil
@@ -1329,15 +1394,15 @@ final class PlayerEngine {
         return urls
     }
 
-    private func handleAttemptFailure(message: String, allowFallback: Bool) {
+    private func handleAttemptFailure(message: String, allowFallback: Bool, detail: String? = nil) {
         guard let item = currentItem, !isAdvancingFallback else { return }
-        guard isNetworkAvailable else {
+        guard isNetworkAvailable || item.streamURL.isFileURL else {
             enterWaitingForNetwork()
             return
         }
         if isReconnecting {
             if attemptReconnect(for: item, reason: "Reconnecting…") { return }
-            failPlayback(message: message, item: item)
+            failPlayback(message: message, item: item, detail: detail)
             return
         }
 
@@ -1356,7 +1421,7 @@ final class PlayerEngine {
                     guard let self, !Task.isCancelled, self.attemptID == myAttempt,
                           self.currentItem?.id == item.id else { return }
                     self.isAdvancingFallback = false
-                    guard self.isNetworkAvailable else {
+                    guard self.isNetworkAvailable || item.streamURL.isFileURL else {
                         self.enterWaitingForNetwork()
                         return
                     }
@@ -1379,7 +1444,7 @@ final class PlayerEngine {
                     guard let self, !Task.isCancelled, self.attemptID == myAttempt,
                           self.currentItem?.id == item.id else { return }
                     self.isAdvancingFallback = false
-                    guard self.isNetworkAvailable else {
+                    guard self.isNetworkAvailable || item.streamURL.isFileURL else {
                         self.enterWaitingForNetwork()
                         return
                     }
@@ -1389,9 +1454,9 @@ final class PlayerEngine {
             }
         }
 
+        if let detail { lastErrorDetail = detail }
         statusMessage = nil
         cancelStartupBudget()
-        showExternalFallbackSuggestion = true
         status = .failed(message)
         let primaryURL = urlCandidates.first ?? item.streamURL
         runFailureProbe(for: item, url: primaryURL, userAgent: uaCandidates.first ?? nil)
@@ -1536,10 +1601,16 @@ final class PlayerEngine {
         return "\(url.scheme ?? "http")://\(host)\(port)\(url.path)"
     }
 
-    private func loadAVMediaTracks(for playerItem: AVPlayerItem) async {
+    private func loadAVMediaTracks(for playerItem: AVPlayerItem, attempt: Int) async {
+        guard attemptID == attempt, currentAVPlayerItem === playerItem, player.currentItem === playerItem else {
+            return
+        }
         let asset = playerItem.asset
 
-        if let group = try? await asset.loadMediaSelectionGroup(for: .audible) {
+        let loadedAudible = try? await asset.loadMediaSelectionGroup(for: .audible)
+        guard !Task.isCancelled, attemptID == attempt,
+              currentAVPlayerItem === playerItem, player.currentItem === playerItem else { return }
+        if let group = loadedAudible {
             audibleGroup = group
             let current = playerItem.currentMediaSelection.selectedMediaOption(in: group)
             audioTracks = group.options.enumerated().map { idx, opt in
@@ -1552,7 +1623,10 @@ final class PlayerEngine {
             audioTracks = []
         }
 
-        if let group = try? await asset.loadMediaSelectionGroup(for: .legible) {
+        let loadedLegible = try? await asset.loadMediaSelectionGroup(for: .legible)
+        guard !Task.isCancelled, attemptID == attempt,
+              currentAVPlayerItem === playerItem, player.currentItem === playerItem else { return }
+        if let group = loadedLegible {
             legibleGroup = group
             let current = playerItem.currentMediaSelection.selectedMediaOption(in: group)
             var options: [MediaTrackOption] = [
@@ -1574,11 +1648,14 @@ final class PlayerEngine {
     private func observeAVPlayerState() {
         timeControlObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] avPlayer, _ in
             let control = avPlayer.timeControlStatus
-            let generation = self?.avGenerationBox.value ?? 0
+            let observedItem = avPlayer.currentItem
             Task { @MainActor [weak self] in
                 guard let self, self.activeBackend == .avPlayer,
-                      self.activeAVGeneration == generation,
-                      let item = self.currentItem else { return }
+                      let observedItem,
+                      self.currentAVPlayerItem === observedItem,
+                      self.player.currentItem === observedItem,
+                      self.currentItem != nil else { return }
+                if self.isWaitingForNetwork { return }
                 if case .failed = self.status { return }
                 switch control {
                 case .playing:
@@ -1594,19 +1671,22 @@ final class PlayerEngine {
                 @unknown default:
                     break
                 }
-                _ = item
             }
         }
     }
 
     private func startPeriodicTimeObserver() {
         let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
-        periodicTimeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
-            let generation = self?.avGenerationBox.value ?? 0
+        let observedPlayer = player
+        periodicTimeObserver = observedPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self, weak observedPlayer] time in
+            let observedItem = observedPlayer?.currentItem
             Task { @MainActor [weak self] in
                 guard let self, self.activeBackend == .avPlayer,
-                      self.activeAVGeneration == generation,
-                      let playerItem = self.player.currentItem else { return }
+                      let observedItem,
+                      self.currentAVPlayerItem === observedItem,
+                      self.player.currentItem === observedItem,
+                      let playerItem = self.currentAVPlayerItem else { return }
+                if self.isWaitingForNetwork { return }
                 let sec = time.seconds
                 if self.avStallDetected, self.status == .buffering,
                    sec.isFinite, sec >= 0, abs(sec - self.currentTime) > 0.05 {
@@ -1697,31 +1777,85 @@ final class PlayerEngine {
     }
 
     private func detectVLCStall(playbackTime: TimeInterval?, now: Date) {
-        guard activeBackend == .vlc, currentItem != nil else { return }
+        guard activeBackend == .vlc, let item = currentItem else { return }
         if status == .paused || status == .loading || status == .ended || status == .idle || now < seekGraceUntil {
             lastVLCPlaybackPosition = playbackTime
             lastVLCAdvanceDate = now
-            if status == .paused { vlcStallActive = false }
+            if status == .paused { vlcStallActive = false; vlcStallStartedDate = nil }
+            return
+        }
+        if case .failed = status {
+            vlcStallActive = false
+            vlcStallStartedDate = nil
             return
         }
         guard status == .playing || (status == .buffering && vlcStallActive) else { return }
-        guard let playbackTime else { return }
-        if lastVLCPlaybackPosition == nil {
+        // Only treat playback as stalled when VLC is actually in its playing state.
+        guard vlcPlayer.state == .playing, vlcPlayer.isPlaying, vlcPlayer.rate > 0 else {
+            lastVLCAdvanceDate = now
+            return
+        }
+
+        // A decoded picture counter that advances proves video is still flowing even if the
+        // reported clock is frozen (common on some live MPEG-TS streams).
+        let displayedPictures = vlcPlayer.media?.statistics.displayedPictures
+        if let previousPictures = lastVLCDisplayedPictures,
+           let displayedPictures,
+           displayedPictures != previousPictures {
+            lastVLCDisplayedPictures = displayedPictures
+            lastVLCAdvanceDate = now
+            if let playbackTime, playbackTime > 0 { hasObservedVLCTimeAdvance = true }
+            if vlcStallActive {
+                vlcStallActive = false
+                vlcStallStartedDate = nil
+                if status == .buffering { status = .playing }
+            }
+            lastVLCPlaybackPosition = playbackTime
+            return
+        }
+        if let displayedPictures { lastVLCDisplayedPictures = displayedPictures }
+
+        guard let playbackTime, playbackTime >= 0 else { return }
+        if let previous = lastVLCPlaybackPosition {
+            if abs(playbackTime - previous) > 0.05 {
+                lastVLCPlaybackPosition = playbackTime
+                lastVLCAdvanceDate = now
+                if playbackTime > 0 { hasObservedVLCTimeAdvance = true }
+                if vlcStallActive {
+                    vlcStallActive = false
+                    vlcStallStartedDate = nil
+                    if status == .buffering { status = .playing }
+                }
+                return
+            }
+        } else {
             lastVLCPlaybackPosition = playbackTime
             lastVLCAdvanceDate = now
             return
         }
-        if abs(playbackTime - (lastVLCPlaybackPosition ?? playbackTime)) > 0.05 {
-            lastVLCPlaybackPosition = playbackTime
+
+        // Never run time-based stall detection until this attempt has seen its clock advance:
+        // live streams that always report `time == 0` play fine and must never show Buffering.
+        guard hasObservedVLCTimeAdvance, playbackTime > 0 else { return }
+        // Ignore the final seconds of VOD while audio drains after the last picture.
+        if !item.isLive, duration > 0, playbackTime >= duration - 2 {
             lastVLCAdvanceDate = now
-            if vlcStallActive {
-                vlcStallActive = false
-                if status == .buffering { status = .playing }
-            }
-        } else if status == .playing && now.timeIntervalSince(lastVLCAdvanceDate) >= 2.0 {
+            return
+        }
+        if status == .playing && now.timeIntervalSince(lastVLCAdvanceDate) >= 3.0 {
             vlcStallActive = true
+            vlcStallStartedDate = now
             vlcStallCount += 1
             status = .buffering
+        } else if vlcStallActive, let started = vlcStallStartedDate,
+                  now.timeIntervalSince(started) >= 10.0 {
+            // Guaranteed escape from a real stall: reconnect (or fail) instead of sitting
+            // on "Buffering…" forever.
+            vlcStallActive = false
+            vlcStallStartedDate = nil
+            if !attemptReconnect(for: item, reason: "Playback stalled — reconnecting…") {
+                failPlayback(message: "Playback stalled.", item: item)
+            }
         }
     }
 
@@ -1832,7 +1966,7 @@ final class PlayerEngine {
     }
 
     private func enterWaitingForNetwork() {
-        guard currentItem != nil else { return }
+        guard let currentItem, !currentItem.streamURL.isFileURL else { return }
         switch status {
         case .idle, .failed, .ended, .paused:
             return
@@ -1841,7 +1975,7 @@ final class PlayerEngine {
         }
         cancelStartupBudget()
         isWaitingForNetwork = true
-        if let item = currentItem, !item.isLive {
+        if !currentItem.isLive {
             currentResumeSeconds = currentResumeSeconds ?? (currentTime > 5 ? currentTime : nil)
         }
         fallbackTask?.cancel()
@@ -1849,6 +1983,12 @@ final class PlayerEngine {
         watchdogTask?.cancel()
         avStallTask?.cancel()
         isAdvancingFallback = false
+        // Pause the draining engine so it cannot report `.playing` while we wait.
+        if activeBackend == .vlc {
+            vlcPlayer.pause()
+        } else {
+            player.pause()
+        }
         status = .buffering
         statusMessage = "Waiting for network…"
     }
@@ -1856,6 +1996,7 @@ final class PlayerEngine {
     private func handleNetworkRestored() {
         guard isWaitingForNetwork, let item = currentItem else { return }
         isWaitingForNetwork = false
+        guard !item.streamURL.isFileURL else { return }
         isReconnecting = false
         reconnectAttempt = 0
         statusMessage = nil
@@ -1891,8 +2032,8 @@ final class PlayerEngine {
     private func handleSystemWillSleep() {
         guard let item = currentItem else { return }
         reportProgressIfNeeded(force: true)
-        wasLivePlayingBeforeSleep = item.isLive && status == .playing
-        if status == .playing || status == .buffering || status == .loading {
+        wasLivePlayingBeforeSleep = item.isLive && status.isActivePlayback
+        if status.isActivePlayback {
             pause()
         }
     }

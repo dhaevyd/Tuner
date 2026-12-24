@@ -86,6 +86,7 @@ final class PlayerContainerNSView: NSView {
 
 struct PlayerStageView: View {
     @Environment(AppState.self) private var state
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let isCompact: Bool
     var surface: PlayerSurface = .inline
 
@@ -141,7 +142,7 @@ struct PlayerStageView: View {
 
                 // Larger VOD transport controls stay centered for quick access,
                 // while the compact controls remain available in the HUD.
-                if isSurfaceOwner && !item.isLive && !isCompact && !isFailed {
+                if isSurfaceOwner && !item.isLive && !isCompact && !isFailed && engine.status != .ended {
                     HStack(spacing: 24) {
                         Button {
                             engine.skip(by: -10)
@@ -230,7 +231,7 @@ struct PlayerStageView: View {
                         Spacer()
                     }
                     .allowsHitTesting(false)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
                     .id(osd.id)
                 }
 
@@ -317,7 +318,7 @@ struct PlayerStageView: View {
             pendingSingleTapTask?.cancel()
             tapFeedbackTask?.cancel()
         }
-        .animation(.easeInOut(duration: 0.16), value: engine.osdMessage)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: engine.osdMessage)
         .onChange(of: engine.currentItem?.id) { _, _ in
             hasPlaybackStarted = isStartedStatus(engine.status)
         }
@@ -372,71 +373,99 @@ struct PlayerStageView: View {
             PlaybackEndedOverlay(item: item)
 
         case .failed(let message):
-            VStack(spacing: 12) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 28))
-                    .foregroundStyle(.yellow)
-                Text("Playback Error")
-                    .font(.headline)
-                    .foregroundStyle(.white)
-                Text(message)
-                    .font(.caption)
-                    .foregroundStyle(.white.opacity(0.8))
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 420)
-                if let detail = engine.lastErrorDetail, !detail.isEmpty {
-                    Text(detail)
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.75))
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
-                        .frame(maxWidth: 460)
-                }
-                if item.isLikelyUnsupportedByAVPlayer {
-                    Text("Raw MPEG-TS/MKV streams play best in an external player (IINA, VLC, or mpv), or switch Xtream format to HLS (.m3u8) in Settings.")
+            if isCompact {
+                VStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 16))
+                        .foregroundStyle(.yellow)
+                    Text("Playback Error")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                    Text(message)
                         .font(.caption2)
-                        .foregroundStyle(.white.opacity(0.65))
+                        .foregroundStyle(.white.opacity(0.8))
                         .multilineTextAlignment(.center)
-                        .frame(maxWidth: 420)
-                }
-                HStack(spacing: 10) {
+                        .lineLimit(2)
                     Button {
-                        engine.reload()
+                        state.reloadPlayback()
                     } label: {
                         Label("Retry", systemImage: "arrow.clockwise")
+                            .font(.caption)
                     }
                     .buttonStyle(.borderedProminent)
-
-                    let altBackend: PlaybackBackend = engine.activeBackend == .vlc ? .avPlayer : .vlc
-                    Button {
-                        engine.reload(withBackend: altBackend)
-                    } label: {
-                        Label("Try \(altBackend.shortName)", systemImage: "arrow.triangle.2.circlepath")
+                    .controlSize(.small)
+                }
+                .padding(12)
+                .frame(maxWidth: 230)
+                .background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.white.opacity(0.14)))
+            } else {
+                VStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 28))
+                        .foregroundStyle(.yellow)
+                    Text("Playback Error")
+                        .font(.headline)
+                        .foregroundStyle(.white)
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.8))
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 420)
+                    if let detail = engine.lastErrorDetail, !detail.isEmpty {
+                        Text(detail)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.75))
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                            .frame(maxWidth: 460)
                     }
-                    .buttonStyle(.bordered)
-
-                    Button {
-                        state.openInExternalPlayer(item)
-                    } label: {
-                        Label("Open in External Player", systemImage: "arrow.up.right.square")
+                    if item.isLikelyUnsupportedByAVPlayer {
+                        Text("Raw MPEG-TS/MKV streams play best in an external player (IINA, VLC, or mpv), or switch Xtream format to HLS (.m3u8) in Settings.")
+                            .font(.caption2)
+                            .foregroundStyle(.white.opacity(0.65))
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 420)
                     }
-                    .buttonStyle(.bordered)
-
-                    if item.isLive && item.streamURL.path.lowercased().hasSuffix(".m3u8") {
+                    HStack(spacing: 10) {
                         Button {
-                            state.openAsMPEGTSInExternalPlayer(item)
+                            state.reloadPlayback()
                         } label: {
-                            Label("Try .ts Externally", systemImage: "film.stack")
+                            Label("Retry", systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(.borderedProminent)
+
+                        let altBackend: PlaybackBackend = engine.activeBackend == .vlc ? .avPlayer : .vlc
+                        Button {
+                            state.reloadPlayback(withBackend: altBackend)
+                        } label: {
+                            Label("Try \(altBackend.shortName)", systemImage: "arrow.triangle.2.circlepath")
                         }
                         .buttonStyle(.bordered)
+
+                        Button {
+                            state.openInExternalPlayer(item)
+                        } label: {
+                            Label("Open in External Player", systemImage: "arrow.up.right.square")
+                        }
+                        .buttonStyle(.bordered)
+
+                        if item.isLive && item.streamURL.path.lowercased().hasSuffix(".m3u8") {
+                            Button {
+                                state.openAsMPEGTSInExternalPlayer(item)
+                            } label: {
+                                Label("Try .ts Externally", systemImage: "film.stack")
+                            }
+                            .buttonStyle(.bordered)
+                        }
                     }
                 }
+                .padding(22)
+                .background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 16))
+                .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(.white.opacity(0.14)))
             }
-            .padding(22)
-            .background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 16))
-            .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(.white.opacity(0.14)))
 
         default:
             EmptyView()
@@ -712,7 +741,7 @@ struct PlayerStageView: View {
                     }
 
                     Button {
-                        engine.reload()
+                        state.reloadPlayback()
                     } label: {
                         Image(systemName: "arrow.clockwise")
                             .font(.system(size: 13))

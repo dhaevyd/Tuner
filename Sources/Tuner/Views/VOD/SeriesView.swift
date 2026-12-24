@@ -7,10 +7,22 @@ struct SeriesView: View {
     private let columns = [
         GridItem(.adaptive(minimum: 150, maximum: 190), spacing: 18)
     ]
+    @State private var scrollID: String?
+    private var isShowingPlayer: Bool {
+        state.isShowingSeriesPlayer && state.playerEngine.currentItem?.kind == .series
+    }
+    private var gridFilterKey: String {
+        "\(state.selectedSeriesCategoryID ?? "")|\(state.seriesFilterQuery)|\(state.seriesSortOrder.rawValue)"
+    }
 
     var body: some View {
-        VStack(spacing: 0) {
-            if state.isShowingSeriesPlayer && state.playerEngine.currentItem?.kind == .series {
+        ZStack {
+            gridContent
+                .opacity(isShowingPlayer ? 0 : 1)
+                .allowsHitTesting(!isShowingPlayer)
+                .accessibilityHidden(isShowingPlayer)
+
+            if isShowingPlayer {
                 HSplitView {
                     seriesListPane
                         .frame(minWidth: 270, idealWidth: 320, maxWidth: 420)
@@ -29,66 +41,12 @@ struct SeriesView: View {
                     }
                     .frame(minWidth: 520)
                 }
-            } else {
-                HStack {
-                    Text(headerTitle)
-                        .font(.title3.weight(.semibold))
-                    Text("\(state.filteredSeries.count)")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Picker("Sort", selection: seriesSortBinding) {
-                        ForEach(VODSortOrder.allCases) { order in
-                            Text(order.rawValue).tag(order)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(width: 210)
-                }
-                .padding(.horizontal, 20)
-                .padding(.vertical, 12)
-
-                Divider()
-
-                if state.filteredSeries.isEmpty {
-                    switch state.catalogSectionState(for: .series) {
-                    case .loading:
-                        CatalogSkeletonGrid(columns: columns)
-                    case .failed(let message):
-                        EmptyStateView(
-                            systemImage: "exclamationmark.triangle",
-                            title: "Couldn't Load Series",
-                            message: message,
-                            actionTitle: "Retry",
-                            action: { Task { await state.syncActiveAccount(includeEPG: false) } }
-                        )
-                    case .ready, .empty:
-                        EmptyStateView(
-                            systemImage: "rectangle.stack.badge.play",
-                            title: state.series.isEmpty ? "No Series Found" : "No Matching Series",
-                            message: state.series.isEmpty
-                                ? "Refresh your Xtream account to load series."
-                                : "Try a different search or category."
-                        )
-                    }
-                } else {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 20) {
-                            SeriesContinueWatchingSection()
-
-                            LazyVGrid(columns: columns, spacing: 22) {
-                                ForEach(state.filteredSeries) { show in
-                                    SeriesCard(show: show)
-                                        .onTapGesture { state.selectedSeries = show }
-                                }
-                            }
-                            .scrollTargetLayout()
-                        }
-                        .padding(20)
-                    }
-                    .scrollPosition(id: seriesScrollPositionBinding)
-                }
             }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onChange(of: gridFilterKey) { _, _ in
+            scrollID = nil
+            state.seriesScrollAnchorID = nil
         }
         .overlay {
             if let show = state.selectedSeries {
@@ -115,18 +73,88 @@ struct SeriesView: View {
         .animation(.easeInOut(duration: 0.16), value: state.selectedSeries?.id)
     }
 
-    private var seriesSortBinding: Binding<VODSortOrder> {
-        Binding(
-            get: { state.seriesSortOrder },
-            set: { state.seriesSortOrder = $0 }
-        )
+    @ViewBuilder
+    private var gridContent: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(headerTitle)
+                    .font(.title3.weight(.semibold))
+                Text("\(state.filteredSeries.count)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Picker("Sort", selection: seriesSortBinding) {
+                    ForEach(VODSortOrder.allCases) { order in
+                        Text(order.rawValue).tag(order)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 210)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+            Divider()
+            if state.filteredSeries.isEmpty {
+                switch state.catalogSectionState(for: .series) {
+                case .loading:
+                    CatalogSkeletonGrid(columns: columns)
+                case .failed(let message):
+                    EmptyStateView(
+                        systemImage: "exclamationmark.triangle",
+                        title: "Couldn't Load Series",
+                        message: message,
+                        actionTitle: "Retry",
+                        action: { Task { await state.syncActiveAccount(includeEPG: false) } }
+                    )
+                case .ready, .empty:
+                    EmptyStateView(
+                        systemImage: "rectangle.stack.badge.play",
+                        title: state.series.isEmpty ? "No Series Found" : "No Matching Series",
+                        message: state.series.isEmpty
+                            ? "Refresh your Xtream account to load series."
+                            : "Try a different search or category.",
+                        actionTitle: state.series.isEmpty ? "Sync Now" : nil,
+                        action: state.series.isEmpty ? { Task { await state.syncActiveAccount() } } : nil
+                    )
+                }
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 20) {
+                            SeriesContinueWatchingSection()
+
+                            LazyVGrid(columns: columns, spacing: 22) {
+                                ForEach(state.filteredSeries) { show in
+                                    SeriesCard(show: show)
+                                        .id(show.id)
+                                        .onTapGesture { state.selectedSeries = show }
+                                }
+                            }
+                            .scrollTargetLayout()
+                        }
+                        .padding(20)
+                    }
+                    .scrollPosition(id: $scrollID)
+                    .onAppear {
+                        restoreScrollPosition(proxy: proxy)
+                    }
+                    .onChange(of: scrollID) { _, newValue in
+                        if state.seriesScrollAnchorID != newValue {
+                            state.seriesScrollAnchorID = newValue
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    private var seriesScrollPositionBinding: Binding<String?> {
-        Binding(
-            get: { state.seriesScrollAnchorID },
-            set: { state.seriesScrollAnchorID = $0 }
-        )
+    private func restoreScrollPosition(proxy: ScrollViewProxy) {
+        guard let target = scrollID ?? state.seriesScrollAnchorID else { return }
+        DispatchQueue.main.async { proxy.scrollTo(target, anchor: .top) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { proxy.scrollTo(target, anchor: .top) }
+    }
+    private var seriesSortBinding: Binding<VODSortOrder> {
+        Binding(get: { state.seriesSortOrder }, set: { state.seriesSortOrder = $0 })
     }
 
     private var headerTitle: String {
@@ -516,7 +544,10 @@ private struct SeriesEpisodesDrawer: View {
             loadError = nil
             isLoading = false
         } catch is CancellationError {
-            // A newer task or dismissal owns the loading state.
+            guard !Task.isCancelled, state.playingSeries?.id == seriesID else { return }
+            // The shared cache was cleared by a sync; offer Retry instead of spinning forever.
+            loadError = "Loading was interrupted. Tap Retry."
+            isLoading = false
         } catch {
             guard !Task.isCancelled, state.playingSeries?.id == seriesID else { return }
             loadError = error.localizedDescription
@@ -797,7 +828,8 @@ struct SeriesDetailSheet: View {
                 selectedSeason = first
             }
         } catch is CancellationError {
-            return
+            guard !Task.isCancelled else { return }
+            loadError = "Loading was interrupted. Tap Retry."
         } catch {
             guard !Task.isCancelled else { return }
             loadError = error.localizedDescription

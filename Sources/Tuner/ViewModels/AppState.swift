@@ -48,14 +48,10 @@ enum NavigationSection: Hashable, Identifiable {
     }
 }
 
-enum PlayerSurface: Int, Comparable, Sendable {
-    case inline = 0
-    case fullscreen = 1
-    case miniPlayer = 2
-
-    static func < (lhs: PlayerSurface, rhs: PlayerSurface) -> Bool {
-        lhs.rawValue < rhs.rawValue
-    }
+enum PlayerSurface: Equatable, Sendable {
+    case inline
+    case fullscreen
+    case miniPlayer
 }
 
 enum VODSortOrder: String, CaseIterable, Identifiable {
@@ -84,8 +80,12 @@ final class AppState {
         }
     }
     var selectedLiveCategoryID: String? = nil
-    var selectedMovieCategoryID: String? = nil
-    var selectedSeriesCategoryID: String? = nil
+    var selectedMovieCategoryID: String? = nil {
+        didSet { if selectedMovieCategoryID != oldValue { moviesScrollAnchorID = nil } }
+    }
+    var selectedSeriesCategoryID: String? = nil {
+        didSet { if selectedSeriesCategoryID != oldValue { seriesScrollAnchorID = nil } }
+    }
     var selectedMovie: VODMovie?
     var selectedSeries: VODSeries?
     var showFavoritesOnly = false
@@ -104,17 +104,31 @@ final class AppState {
         didSet { scheduleSearchDebounce(for: .live) }
     }
     var moviesSearchQuery: String = "" {
-        didSet { scheduleSearchDebounce(for: .movies) }
+        didSet {
+            if moviesSearchQuery != oldValue { moviesScrollAnchorID = nil }
+            scheduleSearchDebounce(for: .movies)
+        }
     }
     var seriesSearchQuery: String = "" {
-        didSet { scheduleSearchDebounce(for: .series) }
+        didSet {
+            if seriesSearchQuery != oldValue { seriesScrollAnchorID = nil }
+            scheduleSearchDebounce(for: .series)
+        }
     }
     var otherSearchQuery: String = ""
     private(set) var liveFilterQuery: String = ""
-    private(set) var moviesFilterQuery: String = ""
-    private(set) var seriesFilterQuery: String = ""
-    var moviesSortOrder: VODSortOrder = .recentlyAdded
-    var seriesSortOrder: VODSortOrder = .recentlyAdded
+    private(set) var moviesFilterQuery: String = "" {
+        didSet { if moviesFilterQuery != oldValue { moviesScrollAnchorID = nil } }
+    }
+    private(set) var seriesFilterQuery: String = "" {
+        didSet { if seriesFilterQuery != oldValue { seriesScrollAnchorID = nil } }
+    }
+    var moviesSortOrder: VODSortOrder = .recentlyAdded {
+        didSet { if moviesSortOrder != oldValue { moviesScrollAnchorID = nil } }
+    }
+    var seriesSortOrder: VODSortOrder = .recentlyAdded {
+        didSet { if seriesSortOrder != oldValue { seriesScrollAnchorID = nil } }
+    }
     @ObservationIgnored var moviesScrollAnchorID: String?
     @ObservationIgnored var seriesScrollAnchorID: String?
 
@@ -166,8 +180,12 @@ final class AppState {
             rebuildSeriesIndex()
         }
     }
-    var epgDatabase: EPGDatabase = .empty
-    var shortEPGByChannelID: [String: [EPGProgram]] = [:]
+    var epgDatabase: EPGDatabase = .empty {
+        didSet { epgRevision += 1 }
+    }
+    var shortEPGByChannelID: [String: [EPGProgram]] = [:] {
+        didSet { epgRevision += 1 }
+    }
     var favoriteIDs: Set<String> = [] {
         didSet { favoriteRevision += 1 }
     }
@@ -192,15 +210,16 @@ final class AppState {
     private(set) var seriesRevision = 0
     private(set) var favoriteRevision = 0
     private(set) var historyRevision = 0
+    private(set) var epgRevision = 0
 
     // Sync state
     var isSyncing = false
     var isSyncingEPG = false
     var isCatalogLoading = false
     var syncStatusText: String = ""
-    var syncStageStates: [CatalogStage: CatalogStageState] = Dictionary(
-        uniqueKeysWithValues: CatalogStage.allCases.map { ($0, .pending) }
-    )
+    var syncStageStates: [CatalogStage: CatalogStageState] = CatalogStage.allCases.reduce(into: [:]) {
+        $0[$1] = .pending
+    }
 
     // Subsystems
     let playerEngine = PlayerEngine()
@@ -219,8 +238,9 @@ final class AppState {
     @ObservationIgnored private var pendingRecordingAction: (() -> Void)?
     @ObservationIgnored private var pendingChannelStepTask: Task<Void, Never>?
     @ObservationIgnored private var settingsSaveTask: Task<Void, Never>?
-    @ObservationIgnored private var windowUpdateObserver: NSObjectProtocol?
     @ObservationIgnored private var textEditingObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private var playingSeriesDetailsTask: Task<Void, Never>?
+    @ObservationIgnored private var catalogCachedSavedAt: [UUID: Date] = [:]
     @ObservationIgnored private var liveSearchDebounceTask: Task<Void, Never>?
     @ObservationIgnored private var moviesSearchDebounceTask: Task<Void, Never>?
     @ObservationIgnored private var seriesSearchDebounceTask: Task<Void, Never>?
@@ -334,26 +354,20 @@ final class AppState {
             self?.handleFullscreenWindowClosed()
         }
 
-        windowUpdateObserver = NotificationCenter.default.addObserver(
-            forName: NSWindow.didUpdateNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.refreshTextInputFocus()
-            }
-        }
         for name in [
             NSControl.textDidBeginEditingNotification,
             NSControl.textDidEndEditingNotification,
-            NSWindow.didBecomeKeyNotification
+            NSText.didBeginEditingNotification,
+            NSText.didEndEditingNotification,
+            NSWindow.didBecomeKeyNotification,
+            NSWindow.didResignKeyNotification
         ] {
             let observer = NotificationCenter.default.addObserver(
                 forName: name,
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
-                Task { @MainActor [weak self] in
+                MainActor.assumeIsolated {
                     self?.refreshTextInputFocus()
                 }
             }
@@ -367,9 +381,6 @@ final class AppState {
     }
 
     deinit {
-        if let windowUpdateObserver {
-            NotificationCenter.default.removeObserver(windowUpdateObserver)
-        }
         for observer in textEditingObservers {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -485,7 +496,13 @@ final class AppState {
         let language = settings.preferredLanguage
         let query = liveFilterQuery
         let categoryID = selectedLiveCategoryID
-        let key = LiveFilterKey(revision: liveChannelsRevision, categoryID: categoryID, query: query, language: language)
+        let key = LiveFilterKey(
+            revision: liveChannelsRevision,
+            epgRevision: query.isEmpty ? 0 : epgRevision,
+            categoryID: categoryID,
+            query: query,
+            language: language
+        )
         if let cache = filteredLiveChannelsCache, cache.key == key { return cache.value }
         let result = computeFilteredLiveChannels(categoryID: categoryID, query: query, language: language)
         filteredLiveChannelsCache = (key, result)
@@ -498,6 +515,7 @@ final class AppState {
         let query = liveFilterQuery
         let liveKey = LiveFilterKey(
             revision: liveChannelsRevision,
+            epgRevision: query.isEmpty ? 0 : epgRevision,
             categoryID: selectedLiveCategoryID,
             query: query,
             language: language
@@ -692,11 +710,7 @@ final class AppState {
 
     var activeItemHomeSection: NavigationSection? {
         guard let item = playerEngine.currentItem else { return nil }
-        switch item.kind {
-        case .live, .catchup: return .liveTV
-        case .movie: return .movies
-        case .series: return .series
-        }
+        return homeSection(for: item)
     }
 
     var isShowingMoviePlayer: Bool {
@@ -889,6 +903,24 @@ final class AppState {
         playingSeriesDetails = details
     }
 
+    /// AppState-owned fallback so next/previous/auto-play keep working even when the series
+    /// drawer is not mounted (e.g. episode started from Recents or moved to the mini-player).
+    private func schedulePlayingSeriesDetailsLoad(for series: VODSeries) {
+        playingSeriesDetailsTask?.cancel()
+        let seriesID = series.id
+        playingSeriesDetailsTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let loaded = try await self.fetchSeriesDetails(for: series)
+                guard !Task.isCancelled, self.playingSeries?.id == seriesID else { return }
+                self.playingSeriesDetails = loaded
+                self.playingSeriesDetailsTask = nil
+            } catch {
+                // The drawer/sheet offer retry; keep playback context intact.
+            }
+        }
+    }
+
     func dismissUpNext(forEpisodeID id: String) {
         dismissedUpNextEpisodeID = id
     }
@@ -1007,6 +1039,7 @@ final class AppState {
     func deleteAccount(_ account: XtreamAccount) {
         KeychainStore.deletePassword(accountID: account.id)
         store.deleteCatalog(for: account.id)
+        catalogCachedSavedAt.removeValue(forKey: account.id)
         accounts.removeAll { $0.id == account.id }
         store.saveAccounts(accounts)
 
@@ -1019,6 +1052,7 @@ final class AppState {
             selectedSeries = nil
             moviesScrollAnchorID = nil
             seriesScrollAnchorID = nil
+            pruneTransientBoxes()
             resetStageStates()
             if let nextID = activeAccountID {
                 startCatalogLoad(for: nextID, forceSync: false)
@@ -1039,6 +1073,7 @@ final class AppState {
         seriesScrollAnchorID = nil
         clearDetailCaches()
         clearActiveCatalog()
+        pruneTransientBoxes()
         epgDatabase = .empty
         shortEPGByChannelID = [:]
         resetStageStates()
@@ -1094,6 +1129,7 @@ final class AppState {
 
         // A pending cache load must not publish stale data over this sync.
         catalogLoadGeneration += 1
+        catalogLoadTask?.cancel()
         catalogLoadTask = nil
         isCatalogLoading = false
 
@@ -1293,19 +1329,25 @@ final class AppState {
     private func applyCatalogOutcome(_ outcome: CatalogStageOutcome, to summary: inout SyncStageSummary) {
         switch outcome {
         case .live(let categories, let channelList):
-            liveCategories = categories.deduplicatedByID()
-            liveChannels = channelList.deduplicatedByID()
-            setStage(.channels, .done(channelList.count))
+            let uniqueCategories = categories.deduplicatedByID()
+            let uniqueChannels = channelList.deduplicatedByID()
+            liveCategories = uniqueCategories
+            liveChannels = uniqueChannels
+            setStage(.channels, .done(uniqueChannels.count))
             summary.succeeded.append(.channels)
         case .movies(let categories, let movieList):
-            movieCategories = categories.deduplicatedByID()
-            movies = movieList.deduplicatedByID()
-            setStage(.movies, .done(movieList.count))
+            let uniqueCategories = categories.deduplicatedByID()
+            let uniqueMovies = movieList.deduplicatedByID()
+            movieCategories = uniqueCategories
+            movies = uniqueMovies
+            setStage(.movies, .done(uniqueMovies.count))
             summary.succeeded.append(.movies)
         case .series(let categories, let seriesList):
-            seriesCategories = categories.deduplicatedByID()
-            series = seriesList.deduplicatedByID()
-            setStage(.series, .done(seriesList.count))
+            let uniqueCategories = categories.deduplicatedByID()
+            let uniqueSeries = seriesList.deduplicatedByID()
+            seriesCategories = uniqueCategories
+            series = uniqueSeries
+            setStage(.series, .done(uniqueSeries.count))
             summary.succeeded.append(.series)
         case .failed(let stage, let message):
             setStage(stage, .failed(message))
@@ -1317,7 +1359,9 @@ final class AppState {
         let accountID = account.id
         if let idx = accounts.firstIndex(where: { $0.id == accountID }) {
             accounts[idx].accountInfo = info
-            accounts[idx].lastSyncedAt = Date()
+            if summary.failures.isEmpty {
+                accounts[idx].lastSyncedAt = Date()
+            }
             accounts[idx].liveCount = liveChannels.count
             accounts[idx].movieCount = movies.count
             accounts[idx].seriesCount = series.count
@@ -1325,6 +1369,14 @@ final class AppState {
         }
 
         if !summary.succeeded.isEmpty {
+            // A partial failure must not advance `savedAt`, otherwise the next launch treats
+            // the missing stages as fresh and skips automatic retry for 12 hours.
+            let savedAt: Date
+            if summary.failures.isEmpty {
+                savedAt = Date()
+            } else {
+                savedAt = catalogCachedSavedAt[accountID] ?? .distantPast
+            }
             // Whatever stage failed keeps its previously cached arrays intact.
             let cached = CachedCatalog(
                 liveCategories: liveCategories,
@@ -1333,9 +1385,10 @@ final class AppState {
                 movies: movies,
                 seriesCategories: seriesCategories,
                 series: series,
-                savedAt: Date()
+                savedAt: savedAt
             )
             store.saveCatalog(cached, for: accountID)
+            catalogCachedSavedAt[accountID] = savedAt
         }
 
         reportSyncOutcome(summary)
@@ -1507,12 +1560,21 @@ final class AppState {
 
     // MARK: - Playback
 
-    func playLiveChannel(_ channel: LiveChannel) {
+    func playLiveChannel(
+        _ channel: LiveChannel,
+        keepFullscreen: Bool = false,
+        keepCurrentSurface: Bool = false
+    ) {
         pendingChannelStepTask?.cancel()
         pendingChannelStepTask = nil
         selectedLiveChannelID = channel.id
         let item = channel.asPlayableItem()
-        startPlayback(item: item, resume: false)
+        startPlayback(
+            item: item,
+            resume: false,
+            keepFullscreen: keepFullscreen,
+            keepCurrentSurface: keepCurrentSurface
+        )
     }
 
     /// Whether opening a movie detail sheet may probe the stream for its download size.
@@ -1587,7 +1649,7 @@ final class AppState {
             return
         }
         if playerEngine.isRecording {
-            pendingRecordingAction = { [weak self] in
+            presentRecordingStopConfirmation { [weak self] in
                 self?.performStartPlayback(
                     item: item,
                     resume: resume,
@@ -1597,7 +1659,6 @@ final class AppState {
                     keepCurrentSurface: keepCurrentSurface
                 )
             }
-            isRecordingStopConfirmationPresented = true
             return
         }
         performStartPlayback(
@@ -1644,12 +1705,25 @@ final class AppState {
                 }
             } else if let seriesID = item.parentID {
                 if playingSeries?.id != seriesID {
-                    playingSeries = self.series.first(where: { $0.id == seriesID })
+                    playingSeries = seriesByID[seriesID]
                     playingSeriesDetails = nil
+                } else if let details, details.series.id == seriesID {
+                    playingSeriesDetails = details
                 }
             } else {
                 playingSeries = nil
                 playingSeriesDetails = nil
+            }
+            if let target = playingSeries {
+                if playingSeriesDetails?.series.id != target.id {
+                    schedulePlayingSeriesDetailsLoad(for: target)
+                } else {
+                    playingSeriesDetailsTask?.cancel()
+                    playingSeriesDetailsTask = nil
+                }
+            } else {
+                playingSeriesDetailsTask?.cancel()
+                playingSeriesDetailsTask = nil
             }
         }
 
@@ -1778,7 +1852,11 @@ final class AppState {
             guard let self, !Task.isCancelled else { return }
             self.pendingChannelStepTask = nil
             guard let channel = self.liveChannelsByID[nextChannel.id] ?? self.selectedLiveChannel else { return }
-            self.playLiveChannel(channel)
+            self.playLiveChannel(
+                channel,
+                keepFullscreen: self.isPlayerFullscreen,
+                keepCurrentSurface: true
+            )
         }
     }
 
@@ -1889,10 +1967,9 @@ final class AppState {
 
     func stopPlayback() {
         if playerEngine.isRecording {
-            pendingRecordingAction = { [weak self] in
+            presentRecordingStopConfirmation { [weak self] in
                 self?.stopPlaybackImmediately()
             }
-            isRecordingStopConfirmationPresented = true
             return
         }
         stopPlaybackImmediately()
@@ -1913,6 +1990,17 @@ final class AppState {
 
     // MARK: - Recording Confirmation
 
+    private func presentRecordingStopConfirmation(_ action: @escaping () -> Void) {
+        pendingRecordingAction = action
+        // The alert lives on MainView; get it out from behind the fullscreen window and
+        // bring the main window forward so the confirmation is actually visible.
+        if fullscreenController.isVisible || playerPresentation == .fullscreen {
+            exitPlayerFullscreen()
+        }
+        mainAppWindow()?.makeKeyAndOrderFront(nil)
+        isRecordingStopConfirmationPresented = true
+    }
+
     func confirmRecordingStopAndContinue() {
         let action = pendingRecordingAction
         pendingRecordingAction = nil
@@ -1923,6 +2011,12 @@ final class AppState {
     func cancelRecordingStopConfirmation() {
         pendingRecordingAction = nil
         isRecordingStopConfirmationPresented = false
+        // Cancelling a channel step confirmation must restore the highlight to what is playing.
+        if let live = playerEngine.currentItem?.liveChannel {
+            if selectedLiveChannelID != live.id { selectedLiveChannelID = live.id }
+        } else if let current = playerEngine.currentItem, current.kind == .live {
+            if selectedLiveChannelID != current.id { selectedLiveChannelID = current.id }
+        }
     }
 
     // MARK: - AppState-routed playback controls
@@ -1931,6 +2025,20 @@ final class AppState {
         guard playerEngine.currentItem != nil else { return }
         presentSurfaceIfNeededBeforeResume()
         playerEngine.play()
+    }
+
+    /// Reloads the current stream, asking first when a recording is in progress.
+    func reloadPlayback(withBackend override: PlaybackBackend? = nil) {
+        guard playerEngine.currentItem != nil else { return }
+        if playerEngine.isRecording {
+            presentRecordingStopConfirmation { [weak self] in
+                guard let self else { return }
+                self.playerEngine.stopRecording()
+                self.playerEngine.reload(withBackend: override)
+            }
+            return
+        }
+        playerEngine.reload(withBackend: override)
     }
 
     func pausePlayback() {
@@ -1947,6 +2055,12 @@ final class AppState {
 
     private func presentSurfaceIfNeededBeforeResume() {
         guard playerEngine.currentItem != nil, playerPresentation == .none else { return }
+        switch playerEngine.status {
+        case .paused, .ended, .failed:
+            break
+        case .idle, .loading, .buffering, .playing:
+            return
+        }
         guard let home = activeItemHomeSection else { return }
         if selectedSection == home {
             playerPresentation = .inline
@@ -1979,10 +2093,9 @@ final class AppState {
     private func handleMiniPlayerUserCloseRequest() -> Bool {
         guard playerPresentation == .miniPlayer else { return true }
         if playerEngine.isRecording {
-            pendingRecordingAction = { [weak self] in
+            presentRecordingStopConfirmation { [weak self] in
                 self?.finishMiniPlayerUserClose()
             }
-            isRecordingStopConfirmationPresented = true
             return false
         }
         return true
@@ -2102,6 +2215,7 @@ final class AppState {
     func clearHistory() {
         history = []
         store.saveHistory(history)
+        pruneTransientBoxes()
     }
 
     func updateSettings(_ mutate: (inout AppSettings) -> Void) {
@@ -2154,6 +2268,9 @@ final class AppState {
                 at: 0
             )
         }
+        if history.count > 120 {
+            history = Array(history.prefix(120))
+        }
         store.saveHistory(history)
     }
 
@@ -2177,6 +2294,7 @@ final class AppState {
                   self.activeAccountID == accountID else { return }
 
             if let cached {
+                self.catalogCachedSavedAt[accountID] = cached.savedAt
                 self.liveCategories = cached.liveCategories.deduplicatedByID()
                 self.liveChannels = cached.liveChannels.deduplicatedByID()
                 self.movieCategories = cached.movieCategories.deduplicatedByID()
@@ -2377,6 +2495,7 @@ final class AppState {
 
     private func historyBox(for itemID: String) -> HistoryEntryBox {
         if let box = historyBoxes[itemID] { return box }
+        if historyBoxes.count >= 2048 { pruneTransientBoxes() }
         let box = HistoryEntryBox()
         historyBoxes[itemID] = box
         return box
@@ -2384,9 +2503,28 @@ final class AppState {
 
     private func seriesResumeBox(for seriesID: String) -> HistoryEntryBox {
         if let box = seriesResumeBoxes[seriesID] { return box }
+        if seriesResumeBoxes.count >= 2048 { pruneTransientBoxes() }
         let box = HistoryEntryBox()
         seriesResumeBoxes[seriesID] = box
         return box
+    }
+
+    /// Drops empty observation boxes created for browsed items that have no history entry.
+    private func pruneTransientBoxes() {
+        if historyBoxes.count > historyIndexedItemIDs.count {
+            for id in historyBoxes.keys where !historyIndexedItemIDs.contains(id) {
+                if let box = historyBoxes.removeValue(forKey: id), box.entry != nil {
+                    box.entry = nil
+                }
+            }
+        }
+        if seriesResumeBoxes.count > resumableSeriesIDs.count {
+            for id in seriesResumeBoxes.keys where !resumableSeriesIDs.contains(id) {
+                if let box = seriesResumeBoxes.removeValue(forKey: id), box.entry != nil {
+                    box.entry = nil
+                }
+            }
+        }
     }
 
     private func rebuildHistoryIndex() {
@@ -2468,6 +2606,7 @@ private struct VODFilterKey: Equatable {
 
 private struct LiveFilterKey: Equatable {
     let revision: Int
+    let epgRevision: Int
     let categoryID: String?
     let query: String
     let language: PreferredLanguage
