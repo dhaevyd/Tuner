@@ -6,28 +6,22 @@ import VLCKit
 
 struct SharedVideoSurfaceView: NSViewRepresentable {
     let engine: PlayerEngine
-    let activeBackend: PlaybackBackend
-    let aspectRatio: AspectRatioMode
+    let surface: PlayerSurface
     let isOwner: Bool
 
     func makeNSView(context: Context) -> VideoSlotNSView {
         let view = VideoSlotNSView()
-        if isOwner {
-            engine.attachVideoSurface(to: view)
-        }
+        engine.registerVideoSlot(view, for: surface)
         return view
     }
 
     func updateNSView(_ nsView: VideoSlotNSView, context: Context) {
-        if isOwner {
-            engine.attachVideoSurface(to: nsView)
-        } else {
-            engine.detachVideoSurface(from: nsView)
-        }
+        engine.refreshVideoSlot(nsView, for: surface, isOwner: isOwner)
     }
 
     static func dismantleNSView(_ nsView: VideoSlotNSView, coordinator: ()) {
-        // Don't stop playback when a SwiftUI view unmounts; only detach if still inside this slot.
+        // Don't stop playback when a SwiftUI view unmounts; move the shared video view out first.
+        nsView.engine?.unregisterVideoSlot(nsView)
         for sub in nsView.subviews {
             sub.removeFromSuperview()
         }
@@ -35,6 +29,9 @@ struct SharedVideoSurfaceView: NSViewRepresentable {
 }
 
 final class VideoSlotNSView: NSView {
+    weak var engine: PlayerEngine?
+    var surface: PlayerSurface?
+
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
@@ -43,6 +40,13 @@ final class VideoSlotNSView: NSView {
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    override var acceptsFirstResponder: Bool { true }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        engine?.videoSlotDidMoveToWindow(self)
     }
 
     override func layout() {
@@ -97,7 +101,6 @@ struct PlayerStageView: View {
     @State private var pendingSingleTapTask: Task<Void, Never>?
     @State private var tapFeedbackIcon: String?
     @State private var tapFeedbackTask: Task<Void, Never>?
-    @State private var showStats = false
     @State private var showRecordPopover = false
     @State private var isScrubbing = false
     @State private var hasPlaybackStarted = false
@@ -107,7 +110,7 @@ struct PlayerStageView: View {
         state.activePlayerSurface == surface
     }
     private var shouldDisplayHUD: Bool {
-        showControls || isFailed || showStats || showRecordPopover || isScrubbing || !engine.isPlaying
+        showControls || isFailed || state.isStreamInfoPopoverPresented || showRecordPopover || isScrubbing || !engine.isPlaying
     }
 
     var body: some View {
@@ -117,8 +120,7 @@ struct PlayerStageView: View {
             if let item = engine.currentItem {
                 SharedVideoSurfaceView(
                     engine: engine,
-                    activeBackend: engine.activeBackend,
-                    aspectRatio: engine.aspectRatio,
+                    surface: surface,
                     isOwner: isSurfaceOwner
                 )
 
@@ -127,6 +129,7 @@ struct PlayerStageView: View {
                     Color.clear
                         .contentShape(Rectangle())
                         .onTapGesture(count: 2) {
+                            state.releaseTextInputFocus()
                             pendingSingleTapTask?.cancel()
                             pendingSingleTapTask = nil
                             if surface == .miniPlayer {
@@ -136,6 +139,7 @@ struct PlayerStageView: View {
                             }
                         }
                         .onTapGesture(count: 1) {
+                            state.releaseTextInputFocus()
                             handleSingleTapOnVideo()
                         }
                 }
@@ -333,7 +337,7 @@ struct PlayerStageView: View {
                 showControls = true
             }
         }
-        .onChange(of: showStats) { _, presented in
+        .onChange(of: state.isStreamInfoPopoverPresented) { _, presented in
             if !presented && engine.isPlaying {
                 scheduleHide()
             }
@@ -505,13 +509,8 @@ struct PlayerStageView: View {
                             Circle()
                                 .fill(.red)
                                 .frame(width: 7, height: 7)
-                            if let limit = engine.recordingLimitSeconds {
-                                Text("REC \(formatTime(engine.recordingElapsedSeconds)) / \(formatTime(limit))")
-                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            } else {
-                                Text("REC \(formatTime(engine.recordingElapsedSeconds))")
-                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            }
+                            Text("REC \(formatTime(engine.recordingElapsedSeconds))")
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
                         }
                         .foregroundStyle(.white)
                         .padding(.horizontal, 8)
@@ -556,34 +555,23 @@ struct PlayerStageView: View {
                 Spacer()
 
                 if !isCompact {
-                    if item.isLive {
-                        Button {
-                            if engine.isRecording {
-                                engine.stopRecording()
-                            } else {
-                                showRecordPopover.toggle()
-                            }
-                        } label: {
-                            Image(systemName: engine.isRecording ? "stop.circle.fill" : "record.circle")
-                                .font(.system(size: 14))
-                                .foregroundStyle(engine.isRecording ? .red : .white)
-                        }
-                        .buttonStyle(HUDIconButtonStyle())
-                        .help(engine.isRecording ? "Stop Recording" : "Record Live TV")
-                        .popover(isPresented: $showRecordPopover, arrowEdge: .bottom) {
-                            recordLimitPopover(for: item)
-                        }
-                    }
-
                     Button {
-                        showStats.toggle()
+                        state.isStreamInfoPopoverPresented.toggle()
                     } label: {
                         Image(systemName: "info.circle")
                             .font(.system(size: 14))
                     }
                     .buttonStyle(HUDIconButtonStyle())
-                    .help("Stream Info")
-                    .popover(isPresented: $showStats, arrowEdge: .bottom) {
+                    .help("Stream Info (I)")
+                    .popover(
+                        isPresented: Binding(
+                            get: { isSurfaceOwner && state.isStreamInfoPopoverPresented },
+                            set: { newValue in
+                                if isSurfaceOwner { state.isStreamInfoPopoverPresented = newValue }
+                            }
+                        ),
+                        arrowEdge: .bottom
+                    ) {
                         statsPopover
                     }
 
@@ -696,6 +684,10 @@ struct PlayerStageView: View {
                     }
                     .buttonStyle(HUDIconButtonStyle())
                     .help("Stop Playback")
+
+                    if item.isLive && !isCompact {
+                        recordTransportControl(for: item)
+                    }
 
                     if item.isLive && !isCompact {
                         Button {
@@ -879,6 +871,59 @@ struct PlayerStageView: View {
         }
     }
 
+    @ViewBuilder
+    private func recordTransportControl(for item: PlayableItem) -> some View {
+        let isVLC = engine.activeBackend == .vlc
+        Button {
+            if engine.isRecording {
+                engine.stopRecording()
+            } else if isVLC {
+                showRecordPopover.toggle()
+            }
+        } label: {
+            if engine.isRecording {
+                HStack(spacing: 5) {
+                    Image(systemName: "stop.fill")
+                        .font(.system(size: 10))
+                    Text(recordingLabel)
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(.red.opacity(0.82), in: Capsule())
+            } else {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(isVLC ? Color.red : Color.red.opacity(0.4))
+                        .frame(width: 8, height: 8)
+                    Text("REC")
+                        .font(.system(size: 10, weight: .bold))
+                }
+                .foregroundStyle(isVLC ? .white : .white.opacity(0.45))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(.white.opacity(0.10), in: Capsule())
+            }
+        }
+        .buttonStyle(.plain)
+        .disabled(!isVLC && !engine.isRecording)
+        .help(!isVLC
+              ? "Recording requires the VLCKit playback engine"
+              : (engine.isRecording ? "Stop Recording (R)" : "Record Live TV (R)"))
+        .popover(isPresented: $showRecordPopover, arrowEdge: .top) {
+            recordLimitPopover(for: item)
+        }
+    }
+
+    private var recordingLabel: String {
+        let elapsed = formatTime(engine.recordingElapsedSeconds)
+        if let limit = engine.recordingLimitSeconds {
+            return "REC \(elapsed) / \(formatTime(limit))"
+        }
+        return "REC \(elapsed)"
+    }
+
     private func recordLimitPopover(for item: PlayableItem) -> some View {
         let nowProgram = item.liveChannel.flatMap { state.nowNext(for: $0).now }
         let remainingProg = nowProgram.map { max(60, $0.end.timeIntervalSinceNow) }
@@ -953,6 +998,15 @@ struct PlayerStageView: View {
             }
             statRow("User-Agent", engine.activeUserAgentLabel)
             statRow("URL", engine.activeURLLabel)
+            Divider()
+            Button {
+                PlaybackLog.shared.copyToClipboard()
+            } label: {
+                Label("Copy Playback Log", systemImage: "doc.on.doc")
+                    .font(.caption)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
         }
         .padding(14)
         .frame(width: 260)
@@ -1028,7 +1082,7 @@ struct PlayerStageView: View {
         guard engine.isPlaying else { return }
         hideTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
-            guard !Task.isCancelled, engine.isPlaying, !isFailed, !showStats, !isScrubbing else { return }
+            guard !Task.isCancelled, engine.isPlaying, !isFailed, !state.isStreamInfoPopoverPresented, !isScrubbing else { return }
             withAnimation(.easeInOut(duration: 0.25)) {
                 showControls = false
             }
@@ -1346,7 +1400,7 @@ private struct PlaybackEndedOverlay: View {
         if !isUpNextShowing {
             VStack(spacing: 12) {
                 Button {
-                    engine.play()
+                    state.togglePlayback()
                 } label: {
                     Label("Replay", systemImage: "arrow.counterclockwise")
                         .font(.system(size: 15, weight: .semibold))

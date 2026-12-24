@@ -14,6 +14,9 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
         panel?.isVisible ?? false
     }
 
+    /// Exposed so the keyboard monitor can recognise the mini-player as a playback window.
+    var panelForKeyboardEvents: NSPanel? { panel }
+
     func show(appState: AppState) {
         isProgrammaticClose = false
         if let existing = panel {

@@ -21,6 +21,9 @@ final class FullscreenPlayerWindowController: NSObject, NSWindowDelegate {
         window?.isVisible ?? false
     }
 
+    /// Exposed so the keyboard monitor can recognise the fullscreen window as a playback window.
+    var windowForKeyboardEvents: NSWindow? { window }
+
     func show(appState: AppState, onScreen preferredScreen: NSScreen? = nil) {
         if let existing = window {
             existing.makeKeyAndOrderFront(nil)

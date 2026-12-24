@@ -155,18 +155,33 @@ struct SettingsView: View {
                 }
             }
 
+            Section("Diagnostics") {
+                HStack {
+                    Text("Playback event log at ~/Library/Logs/Tuner/playback.log")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Copy Playback Log") {
+                        PlaybackLog.shared.copyToClipboard()
+                    }
+                    Button("Reveal Log in Finder") {
+                        PlaybackLog.shared.revealLogInFinder()
+                    }
+                }
+            }
+
             Section("Keyboard Shortcuts") {
-                shortcutRow("Play / Pause", "Space")
-                shortcutRow("Mute / Unmute", "M")
-                shortcutRow("Video Fullscreen", "F / Esc")
-                shortcutRow("Previous / Next Channel", "↑ / ↓")
-                shortcutRow("Seek ±10s (VOD)", "← / →")
-                shortcutRow("Picture-in-Picture", "⌘P")
-                shortcutRow("Refresh Active Account", "⌘R")
-                shortcutRow("Add Account", "⌘N")
-                shortcutRow("Cycle Aspect Ratio", "⇧⌘A")
-                shortcutRow("Open in External Player", "⇧⌘O")
-                shortcutRow("Playlists", "⌘6")
+                ForEach(PlaybackKeyboard.shortcutGroups, id: \.group) { section in
+                    ForEach(section.shortcuts) { shortcut in
+                        shortcutRow(shortcut.action, shortcut.keys)
+                    }
+                }
+                HStack {
+                    Spacer()
+                    Button("Show All Keyboard Shortcuts…") {
+                        state.showKeyboardShortcuts()
+                    }
+                }
             }
 
             Section("About") {

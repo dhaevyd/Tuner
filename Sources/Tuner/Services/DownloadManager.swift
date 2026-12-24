@@ -94,6 +94,9 @@ final class DownloadManager: NSObject {
     @ObservationIgnored private var activeTasks: [String: URLSessionDownloadTask] = [:]
     @ObservationIgnored private var taskIDToEntryID: [Int: String] = [:]
     @ObservationIgnored private var expectedSizeCache: [URL: Int64] = [:]
+    @ObservationIgnored private var activeProbeSessions: [ObjectIdentifier: URLSession] = [:]
+    /// Set by AppState; returns false while a single-connection account is playing/pending.
+    @ObservationIgnored var isStreamProbeAllowed: ((UUID) -> Bool)?
     @ObservationIgnored private let encoder: JSONEncoder = {
         let enc = JSONEncoder()
         enc.dateEncodingStrategy = .iso8601
@@ -143,17 +146,35 @@ final class DownloadManager: NSObject {
         return entry.localFileURL
     }
 
+    func cancelActiveProbes() {
+        let sessions = activeProbeSessions.values
+        activeProbeSessions.removeAll()
+        for session in sessions {
+            session.invalidateAndCancel()
+        }
+    }
+
+    private func probeAllowed(accountID: UUID) -> Bool {
+        isStreamProbeAllowed?(accountID) ?? true
+    }
+
     /// Probes expected download size in bytes using HTTP HEAD (with Range fallback).
     func probeExpectedSize(for item: PlayableItem) async -> Int64? {
         let url = item.streamURL
         if let cached = expectedSizeCache[url] {
             return cached
         }
+        guard probeAllowed(accountID: item.accountID) else { return nil }
 
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 8
         let probeSession = URLSession(configuration: config)
-        defer { probeSession.invalidateAndCancel() }
+        let key = ObjectIdentifier(probeSession)
+        activeProbeSessions[key] = probeSession
+        defer {
+            activeProbeSessions.removeValue(forKey: key)
+            probeSession.invalidateAndCancel()
+        }
 
         // 1. Try HEAD first
         var headReq = URLRequest(url: url)
@@ -165,10 +186,12 @@ final class DownloadManager: NSObject {
            let http = resp as? HTTPURLResponse,
            (200...299).contains(http.statusCode),
            http.expectedContentLength > 0 {
+            guard probeAllowed(accountID: item.accountID) else { return nil }
             expectedSizeCache[url] = http.expectedContentLength
             return http.expectedContentLength
         }
 
+        guard probeAllowed(accountID: item.accountID) else { return nil }
         // 2. Fallback: 1-byte Range GET to read Content-Range: bytes 0-0/<total>
         var rangeReq = URLRequest(url: url)
         rangeReq.httpMethod = "GET"
@@ -178,6 +201,7 @@ final class DownloadManager: NSObject {
         }
         if let (_, resp) = try? await probeSession.data(for: rangeReq),
            let http = resp as? HTTPURLResponse {
+            guard probeAllowed(accountID: item.accountID) else { return nil }
             if let contentRange = http.value(forHTTPHeaderField: "Content-Range"),
                let totalStr = contentRange.split(separator: "/").last,
                let total = Int64(totalStr), total > 0 {

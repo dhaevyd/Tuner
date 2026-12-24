@@ -90,7 +90,16 @@ final class AppState {
     var selectedSeries: VODSeries?
     var showFavoritesOnly = false
     /// Single source of truth for where the loaded item is drawn.
-    private(set) var playerPresentation: PlayerPresentation = .none
+    private(set) var playerPresentation: PlayerPresentation = .none {
+        didSet {
+            guard playerPresentation != oldValue else { return }
+            playerEngine.setOwnerSurface(Self.playerSurface(for: playerPresentation))
+            isStreamInfoPopoverPresented = false
+            releaseTextInputFocus()
+        }
+    }
+    /// Shared with PlayerStageView so the I shortcut can toggle the stream-info popover on the owner surface.
+    var isStreamInfoPopoverPresented = false
     /// Series context used for playback (next/previous episode, auto-play, drawer).
     /// Only changed when an episode actually starts.
     var playingSeries: VODSeries?
@@ -136,8 +145,6 @@ final class AppState {
     var isNewPlaylistSheetPresented = false
     var pendingPlaylistItem: PlayableItem?
     var selectedPlaylistID: UUID?
-    /// True while any text view (search field, text field editor) is first responder.
-    var isSearchFocused = false
     var bannerMessage: String?
     var errorMessage: String?
 
@@ -238,8 +245,9 @@ final class AppState {
     @ObservationIgnored private var pendingRecordingAction: (() -> Void)?
     @ObservationIgnored private var pendingChannelStepTask: Task<Void, Never>?
     @ObservationIgnored private var settingsSaveTask: Task<Void, Never>?
-    @ObservationIgnored private var textEditingObservers: [NSObjectProtocol] = []
     @ObservationIgnored private var playingSeriesDetailsTask: Task<Void, Never>?
+    @ObservationIgnored private var keyboardController: PlaybackKeyboardController?
+    @ObservationIgnored private var previousLiveChannelID: String?
     @ObservationIgnored private var catalogCachedSavedAt: [UUID: Date] = [:]
     @ObservationIgnored private var liveSearchDebounceTask: Task<Void, Never>?
     @ObservationIgnored private var moviesSearchDebounceTask: Task<Void, Never>?
@@ -343,6 +351,9 @@ final class AppState {
         playerEngine.mediaSession.onSeek = { [weak self] seconds in
             self?.playerEngine.seek(to: seconds)
         }
+        downloadManager.isStreamProbeAllowed = { [weak self] accountID in
+            self?.shouldProbeExpectedSize(for: accountID) ?? false
+        }
 
         miniPlayerController.onUserCloseRequest = { [weak self] in
             self?.handleMiniPlayerUserCloseRequest() ?? true
@@ -354,26 +365,7 @@ final class AppState {
             self?.handleFullscreenWindowClosed()
         }
 
-        for name in [
-            NSControl.textDidBeginEditingNotification,
-            NSControl.textDidEndEditingNotification,
-            NSText.didBeginEditingNotification,
-            NSText.didEndEditingNotification,
-            NSWindow.didBecomeKeyNotification,
-            NSWindow.didResignKeyNotification
-        ] {
-            let observer = NotificationCenter.default.addObserver(
-                forName: name,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    self?.refreshTextInputFocus()
-                }
-            }
-            textEditingObservers.append(observer)
-        }
-
+        keyboardController = PlaybackKeyboardController(appState: self)
         rebuildHistoryIndex()
         if let activeID = activeAccountID {
             startCatalogLoad(for: activeID, forceSync: false)
@@ -381,16 +373,7 @@ final class AppState {
     }
 
     deinit {
-        for observer in textEditingObservers {
-            NotificationCenter.default.removeObserver(observer)
-        }
-    }
-
-    private func refreshTextInputFocus() {
-        let focused = NSApp.keyWindow?.firstResponder is NSTextView
-        if isSearchFocused != focused {
-            isSearchFocused = focused
-        }
+        // PlaybackKeyboardController removes its local event monitor in deinit.
     }
 
     private func handlePlayerPreferencesChanged() {
@@ -739,7 +722,11 @@ final class AppState {
 
     var activePlayerSurface: PlayerSurface? {
         guard playerEngine.currentItem != nil else { return nil }
-        switch playerPresentation {
+        return Self.playerSurface(for: playerPresentation)
+    }
+
+    private static func playerSurface(for presentation: PlayerPresentation) -> PlayerSurface? {
+        switch presentation {
         case .none: return nil
         case .inline: return .inline
         case .miniPlayer: return .miniPlayer
@@ -1563,10 +1550,18 @@ final class AppState {
     func playLiveChannel(
         _ channel: LiveChannel,
         keepFullscreen: Bool = false,
-        keepCurrentSurface: Bool = false
+        keepCurrentSurface: Bool = false,
+        recordPrevious: Bool = true
     ) {
         pendingChannelStepTask?.cancel()
         pendingChannelStepTask = nil
+        if recordPrevious,
+           let playing = playerEngine.currentItem,
+           playing.isLive,
+           let oldID = playing.liveChannel?.id,
+           oldID != channel.id {
+            previousLiveChannelID = oldID
+        }
         selectedLiveChannelID = channel.id
         let item = channel.asPlayableItem()
         startPlayback(
@@ -1577,14 +1572,36 @@ final class AppState {
         )
     }
 
+    func jumpToPreviousLiveChannel() {
+        guard let current = playerEngine.currentItem, current.isLive else { return }
+        if let task = pendingChannelStepTask {
+            task.cancel()
+            pendingChannelStepTask = nil
+        }
+        guard let previousID = previousLiveChannelID,
+              previousID != current.liveChannel?.id,
+              let previous = liveChannelsByID[previousID] else {
+            playerEngine.postOSDMessage(icon: "clock.arrow.circlepath", text: "No Previous Channel")
+            return
+        }
+        let currentID = current.liveChannel?.id ?? selectedLiveChannelID
+        previousLiveChannelID = currentID
+        playLiveChannel(
+            previous,
+            keepFullscreen: isPlayerFullscreen,
+            keepCurrentSurface: true,
+            recordPrevious: false
+        )
+        playerEngine.postOSDMessage(icon: "backward.end.fill", text: "Previous: \(previous.name)")
+    }
+
     /// Whether opening a movie detail sheet may probe the stream for its download size.
     /// Many Xtream accounts allow a single connection; probing would knock out playback.
     func shouldProbeExpectedSize(for accountID: UUID) -> Bool {
         if let account = accounts.first(where: { $0.id == accountID }),
            let info = account.accountInfo,
            info.maxConnections <= 1,
-           playerEngine.currentItem != nil,
-           playerEngine.status.isActivePlayback {
+           playerEngine.isPlaybackConnectionBusy {
             return false
         }
         return true
@@ -1684,7 +1701,7 @@ final class AppState {
         // Next/previous/auto-play started from the mini-player stays there instead of pulling
         // the user back to the Series section.
         let stayMiniPlayer = keepCurrentSurface && !stayFullscreen
-            && playerPresentation == .miniPlayer && selectedSection != home
+            && playerPresentation == .miniPlayer
 
         // Close floating surfaces programmatically; playback continues into the new item.
         if !stayMiniPlayer, playerPresentation == .miniPlayer || miniPlayerController.isVisible {
@@ -1767,7 +1784,16 @@ final class AppState {
             playerEngine.stopRecording()
         }
 
-        playerEngine.play(item: effectiveItem, backend: settings.playbackBackend, resumeAt: resumePos)
+        let maxConnections = accounts.first(where: { $0.id == item.accountID })?.accountInfo?.maxConnections
+        if let maxConnections, maxConnections <= 1 {
+            downloadManager.cancelActiveProbes()
+        }
+        playerEngine.play(
+            item: effectiveItem,
+            backend: settings.playbackBackend,
+            resumeAt: resumePos,
+            maxConnections: maxConnections
+        )
         miniPlayerController.updateTitle(item.title)
         recordHistory(for: item)
 
@@ -1809,6 +1835,21 @@ final class AppState {
         bannerMessage = "Recording \(channelName) (\(limit.label))."
     }
 
+    func toggleLiveRecording() {
+        guard let item = playerEngine.currentItem, item.isLive else { return }
+        if playerEngine.isRecording {
+            playerEngine.stopRecording()
+            return
+        }
+        if playerEngine.activeBackend != .vlc {
+            let message = "Recording requires the VLCKit playback engine."
+            errorMessage = message
+            playerEngine.postOSDMessage(icon: "exclamationmark.triangle", text: message)
+            return
+        }
+        startLiveRecording(limit: .untilStopped)
+    }
+
     func playLocalRecording(_ recording: RecordingEntry) {
         guard let url = recording.localFileURL else {
             errorMessage = "Recording file not found on disk."
@@ -1846,6 +1887,7 @@ final class AppState {
         }
         // Update the list highlight immediately; coalesce rapid Up/Down steps.
         selectedLiveChannelID = nextChannel.id
+        playerEngine.postOSDMessage(icon: delta < 0 ? "backward.end.fill" : "forward.end.fill", text: "Channel: \(nextChannel.name)")
         pendingChannelStepTask?.cancel()
         pendingChannelStepTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 250_000_000)
@@ -2047,10 +2089,198 @@ final class AppState {
 
     func togglePlayback() {
         guard playerEngine.currentItem != nil else { return }
+        switch playerEngine.status {
+        case .loading:
+            playerEngine.postOSDMessage(icon: "hourglass", text: "Loading…")
+            return
+        case .buffering where !playerEngine.isMidStreamBuffering:
+            playerEngine.postOSDMessage(icon: "hourglass", text: "Loading…")
+            return
+        case .idle:
+            return
+        default:
+            break
+        }
         if !playerEngine.isPlaying {
             presentSurfaceIfNeededBeforeResume()
         }
+        let before = playerEngine.status
         playerEngine.togglePlayPause()
+        switch before {
+        case .failed:
+            playerEngine.postOSDMessage(icon: "arrow.clockwise", text: "Retrying…")
+        case .ended:
+            playerEngine.postOSDMessage(icon: "arrow.counterclockwise", text: "Replaying…")
+        case .playing, .buffering:
+            playerEngine.postOSDMessage(icon: "pause.fill", text: "Paused")
+        case .paused:
+            playerEngine.postOSDMessage(icon: "play.fill", text: "Playing")
+        default:
+            break
+        }
+    }
+
+    // MARK: - Keyboard Actions & Focus
+
+    func releaseTextInputFocus() {
+        var windows: [NSWindow] = []
+        if let key = NSApp.keyWindow { windows.append(key) }
+        if let main = NSApp.mainWindow, !windows.contains(where: { $0 === main }) { windows.append(main) }
+        for window in NSApp.windows where !(window is NSPanel) && !windows.contains(where: { $0 === window }) {
+            windows.append(window)
+        }
+        for window in windows {
+            let responder = window.firstResponder
+            if responder is NSTextView || responder is NSTextField || responder is NSSearchField {
+                window.makeFirstResponder(nil)
+            }
+        }
+    }
+
+    func showKeyboardShortcuts() {
+        KeyboardShortcutsWindowController.shared.show()
+    }
+
+    /// Returns true when the key event was handled (the monitor swallows it), false to pass it on.
+    func performPlaybackKeyAction(_ action: PlaybackAction) -> Bool {
+        switch action {
+        case .togglePlayPause:
+            togglePlayback()
+            return true
+        case .seekRelative, .seekToFraction, .seekToStart, .liveNotSeekable:
+            return handleSeekKeyAction(action)
+        case .volumeDelta, .toggleMute:
+            return handleVolumeKeyAction(action)
+        case .channelStep, .previousChannel, .toggleRecording:
+            return handleLiveKeyAction(action)
+        case .toggleFullscreen, .exitFullscreen, .toggleMiniPlayer, .toggleStreamInfo:
+            return handleSurfaceKeyAction(action)
+        case .nextEpisode, .previousEpisode:
+            return handleEpisodeKeyAction(action)
+        case .stepPlaybackRate, .resetPlaybackRate, .cycleSubtitles, .cycleAudio, .cycleAspectRatio:
+            return handleTrackKeyAction(action)
+        }
+    }
+
+    private func handleSeekKeyAction(_ action: PlaybackAction) -> Bool {
+        let isLive = playerEngine.currentItem?.isLive == true
+        switch action {
+        case .seekRelative(let delta):
+            if isLive { return showLiveKeyOSD() }
+            playerEngine.skip(by: delta)
+        case .seekToFraction(let fraction):
+            if isLive { return showLiveKeyOSD() }
+            playerEngine.seek(toFraction: fraction)
+        case .seekToStart:
+            if isLive { return showLiveKeyOSD() }
+            playerEngine.seekToStart()
+        case .liveNotSeekable:
+            return showLiveKeyOSD()
+        default:
+            break
+        }
+        return true
+    }
+
+    private func showLiveKeyOSD() -> Bool {
+        playerEngine.postOSDMessage(icon: "dot.radiowaves.left.and.right", text: "Live")
+        return true
+    }
+
+    private func handleVolumeKeyAction(_ action: PlaybackAction) -> Bool {
+        switch action {
+        case .volumeDelta(let delta):
+            playerEngine.adjustVolume(by: delta)
+        case .toggleMute:
+            playerEngine.toggleMute()
+        default:
+            break
+        }
+        return true
+    }
+
+    private func handleLiveKeyAction(_ action: PlaybackAction) -> Bool {
+        switch action {
+        case .channelStep(let delta):
+            stepLiveChannel(by: delta)
+        case .previousChannel:
+            jumpToPreviousLiveChannel()
+        case .toggleRecording:
+            toggleLiveRecording()
+        default:
+            break
+        }
+        return true
+    }
+
+    private func handleSurfaceKeyAction(_ action: PlaybackAction) -> Bool {
+        switch action {
+        case .toggleFullscreen:
+            guard playerEngine.currentItem != nil else { return true }
+            togglePlayerFullscreen()
+            playerEngine.postOSDMessage(
+                icon: isPlayerFullscreen ? "arrow.up.left.and.arrow.down.right" : "arrow.down.right.and.arrow.up.left",
+                text: isPlayerFullscreen ? "Fullscreen" : "Exit Fullscreen"
+            )
+        case .exitFullscreen:
+            guard isPlayerFullscreen else { return false }
+            exitPlayerFullscreen()
+            playerEngine.postOSDMessage(icon: "arrow.down.right.and.arrow.up.left", text: "Exit Fullscreen")
+        case .toggleMiniPlayer:
+            guard playerEngine.currentItem != nil else { return true }
+            toggleMiniPlayer()
+            playerEngine.postOSDMessage(
+                icon: isMiniPlayerPresented ? "pip.enter" : "pip.exit",
+                text: isMiniPlayerPresented ? "Mini-Player" : "Returned to App"
+            )
+        case .toggleStreamInfo:
+            guard playerEngine.currentItem != nil else { return true }
+            isStreamInfoPopoverPresented.toggle()
+            playerEngine.postOSDMessage(icon: "info.circle", text: "Stream Info")
+        default:
+            break
+        }
+        return true
+    }
+
+    private func handleEpisodeKeyAction(_ action: PlaybackAction) -> Bool {
+        switch action {
+        case .nextEpisode:
+            guard let next = nextEpisodeForCurrentPlayback() else {
+                playerEngine.postOSDMessage(icon: "forward.end.fill", text: "No Next Episode")
+                return true
+            }
+            playNextEpisode(next)
+            playerEngine.postOSDMessage(icon: "forward.end.fill", text: "Next: \(next.codeLabel)")
+        case .previousEpisode:
+            guard let prev = previousEpisodeForCurrentPlayback() else {
+                playerEngine.postOSDMessage(icon: "backward.end.fill", text: "No Previous Episode")
+                return true
+            }
+            playNextEpisode(prev)
+            playerEngine.postOSDMessage(icon: "backward.end.fill", text: "Previous: \(prev.codeLabel)")
+        default:
+            break
+        }
+        return true
+    }
+
+    private func handleTrackKeyAction(_ action: PlaybackAction) -> Bool {
+        switch action {
+        case .stepPlaybackRate(let direction):
+            playerEngine.stepPlaybackRate(direction)
+        case .resetPlaybackRate:
+            playerEngine.resetPlaybackRate()
+        case .cycleSubtitles:
+            playerEngine.cycleSubtitleTrack()
+        case .cycleAudio:
+            playerEngine.cycleAudioTrack()
+        case .cycleAspectRatio:
+            playerEngine.cycleAspectRatio()
+        default:
+            break
+        }
+        return true
     }
 
     private func presentSurfaceIfNeededBeforeResume() {

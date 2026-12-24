@@ -38,11 +38,9 @@ struct TunerApp: App {
             }
 
             CommandMenu("Playback") {
-                Button(appState.playerEngine.isPlaying ? "Pause" : "Play") {
+                Button(appState.playerEngine.isPlaying ? "Pause (Space)" : "Play (Space)") {
                     appState.togglePlayback()
                 }
-                .keyboardShortcut(.space, modifiers: [])
-                .disabled(appState.isSearchFocused)
 
                 Button("Stop Playback") {
                     appState.stopPlayback()
@@ -50,37 +48,32 @@ struct TunerApp: App {
                 .keyboardShortcut(".", modifiers: .command)
                 .disabled(appState.playerEngine.currentItem == nil)
 
-                Button(appState.playerEngine.isMuted ? "Unmute" : "Mute") {
+                Button(appState.playerEngine.isMuted ? "Unmute (M)" : "Mute (M)") {
                     appState.playerEngine.toggleMute()
                 }
-                .keyboardShortcut("m", modifiers: [])
-                .disabled(appState.isSearchFocused)
+
+                Button(appState.playerEngine.isRecording ? "Stop Recording (R)" : "Start Recording (R)") {
+                    appState.toggleLiveRecording()
+                }
+                .disabled(appState.playerEngine.currentItem?.isLive != true)
 
                 Divider()
 
-                Button("Previous Channel") {
+                Button("Previous Channel (↑)") {
                     appState.stepLiveChannel(by: -1)
                 }
-                .keyboardShortcut(.upArrow, modifiers: [])
-                .disabled(appState.isSearchFocused)
 
-                Button("Next Channel") {
+                Button("Next Channel (↓)") {
                     appState.stepLiveChannel(by: 1)
                 }
-                .keyboardShortcut(.downArrow, modifiers: [])
-                .disabled(appState.isSearchFocused)
 
-                Button("Skip Back 10s") {
-                    appState.playerEngine.skip(by: -10)
+                Button("Skip Back 10s (←)") {
+                    _ = appState.performPlaybackKeyAction(.seekRelative(-10))
                 }
-                .keyboardShortcut(.leftArrow, modifiers: [])
-                .disabled(appState.isSearchFocused)
 
-                Button("Skip Forward 10s") {
-                    appState.playerEngine.skip(by: 10)
+                Button("Skip Forward 10s (→)") {
+                    _ = appState.performPlaybackKeyAction(.seekRelative(10))
                 }
-                .keyboardShortcut(.rightArrow, modifiers: [])
-                .disabled(appState.isSearchFocused)
 
                 Divider()
 
@@ -89,11 +82,9 @@ struct TunerApp: App {
                 }
                 .keyboardShortcut("p", modifiers: .command)
 
-                Button(appState.isPlayerFullscreen ? "Exit Video Fullscreen" : "Video Fullscreen") {
+                Button(appState.isPlayerFullscreen ? "Exit Video Fullscreen (F / Esc)" : "Video Fullscreen (F)") {
                     appState.togglePlayerFullscreen()
                 }
-                .keyboardShortcut("f", modifiers: [])
-                .disabled(appState.isSearchFocused)
 
                 Button("Cycle Aspect Ratio") {
                     appState.playerEngine.cycleAspectRatio()
@@ -107,6 +98,12 @@ struct TunerApp: App {
                         appState.openInExternalPlayer(current)
                     }
                     .keyboardShortcut("o", modifiers: [.command, .shift])
+                }
+            }
+
+            CommandGroup(replacing: .help) {
+                Button("Keyboard Shortcuts") {
+                    appState.showKeyboardShortcuts()
                 }
             }
 
