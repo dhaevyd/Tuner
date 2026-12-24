@@ -50,9 +50,8 @@ enum NavigationSection: Hashable, Identifiable {
 
 enum PlayerSurface: Int, Comparable, Sendable {
     case inline = 0
-    case docked = 1
-    case fullscreen = 2
-    case miniPlayer = 3
+    case fullscreen = 1
+    case miniPlayer = 2
 
     static func < (lhs: PlayerSurface, rhs: PlayerSurface) -> Bool {
         lhs.rawValue < rhs.rawValue
@@ -80,18 +79,18 @@ final class AppState {
     var selectedLiveCategoryID: String? = nil
     var selectedMovieCategoryID: String? = nil
     var selectedSeriesCategoryID: String? = nil
-    var isShowingMoviePlayer = false
-    var isShowingSeriesPlayer = false
-    var activeSeries: VODSeries?
-    var activeSeriesDetails: VODSeriesDetails?
+    /// Single source of truth for where the loaded item is drawn.
+    private(set) var playerPresentation: PlayerPresentation = .none
+    /// Series context used for playback (next/previous episode, auto-play, drawer).
+    /// Only changed when an episode actually starts.
+    var playingSeries: VODSeries?
+    var playingSeriesDetails: VODSeriesDetails?
     var lastActiveEpisodeID: String?
+    var dismissedUpNextEpisodeID: String?
+    var isRecordingStopConfirmationPresented = false
     var searchQuery: String = ""
     var vodSortOrder: VODSortOrder = .recentlyAdded
     var isAddAccountSheetPresented = false
-    var isMiniPlayerPresented = false
-    var isPlayerFullscreen = false
-    var isDockedPlayerDismissed = false
-    var didEnterNativeFullscreenForPlayer = false
     var isNewPlaylistSheetPresented = false
     var pendingPlaylistItem: PlayableItem?
     var selectedPlaylistID: UUID?
@@ -129,6 +128,8 @@ final class AppState {
     private let store = PersistenceStore()
     private let xtreamClient = XtreamClient()
     private var epgSyncTask: Task<Void, Never>?
+    @ObservationIgnored private var isStartingPlayback = false
+    @ObservationIgnored private var pendingRecordingAction: (() -> Void)?
 
     init() {
         self.settings = store.loadSettings()
@@ -160,13 +161,13 @@ final class AppState {
         }
 
         playerEngine.mediaSession.onPlay = { [weak self] in
-            self?.playerEngine.play()
+            self?.resumePlayback()
         }
         playerEngine.mediaSession.onPause = { [weak self] in
-            self?.playerEngine.pause()
+            self?.pausePlayback()
         }
         playerEngine.mediaSession.onTogglePlayPause = { [weak self] in
-            self?.playerEngine.togglePlayPause()
+            self?.togglePlayback()
         }
         playerEngine.mediaSession.onNext = { [weak self] in
             guard let self else { return }
@@ -188,11 +189,14 @@ final class AppState {
             self?.playerEngine.seek(to: seconds)
         }
 
-        miniPlayerController.onClose = { [weak self] in
-            self?.isMiniPlayerPresented = false
+        miniPlayerController.onUserCloseRequest = { [weak self] in
+            self?.handleMiniPlayerUserCloseRequest() ?? true
+        }
+        miniPlayerController.onUserClose = { [weak self] in
+            self?.handleMiniPlayerClosedByUser()
         }
         fullscreenController.onClose = { [weak self] in
-            self?.isPlayerFullscreen = false
+            self?.handleFullscreenWindowClosed()
         }
 
         if let activeID = activeAccountID {
@@ -344,50 +348,103 @@ final class AppState {
         }
     }
 
+    var isShowingMoviePlayer: Bool {
+        guard playerPresentation == .inline,
+              playerEngine.currentItem?.kind == .movie else { return false }
+        return selectedSection == .movies
+    }
+
+    var isShowingSeriesPlayer: Bool {
+        guard playerPresentation == .inline,
+              playerEngine.currentItem?.kind == .series else { return false }
+        return selectedSection == .series
+    }
+
+    var isMiniPlayerPresented: Bool {
+        playerPresentation == .miniPlayer
+    }
+
+    var isPlayerFullscreen: Bool {
+        playerPresentation == .fullscreen
+    }
+
+    var isPlaybackActive: Bool {
+        playerEngine.currentItem != nil && playerEngine.status.isActivePlayback
+    }
+
     var activePlayerSurface: PlayerSurface? {
-        guard let item = playerEngine.currentItem else { return nil }
-        if isMiniPlayerPresented { return .miniPlayer }
-        if isPlayerFullscreen { return .fullscreen }
-        switch item.kind {
-        case .live, .catchup:
-            return selectedSection == .liveTV ? .inline : nil
-        case .movie:
-            return (selectedSection == .movies && isShowingMoviePlayer) ? .inline : nil
-        case .series:
-            return (selectedSection == .series && isShowingSeriesPlayer) ? .inline : nil
+        guard playerEngine.currentItem != nil else { return nil }
+        switch playerPresentation {
+        case .none: return nil
+        case .inline: return .inline
+        case .miniPlayer: return .miniPlayer
+        case .fullscreen: return .fullscreen
         }
     }
 
-    var shouldShowDockedPlayer: Bool {
-        false
+    private func homeSection(for item: PlayableItem) -> NavigationSection {
+        switch item.kind {
+        case .live, .catchup: return .liveTV
+        case .movie: return .movies
+        case .series: return .series
+        }
     }
 
     private func handleSectionChanged(from oldSection: NavigationSection, to newSection: NavigationSection) {
-        guard let item = playerEngine.currentItem, let homeSection = activeItemHomeSection else { return }
+        guard !isStartingPlayback else { return }
+        guard playerEngine.currentItem != nil, let homeSection = activeItemHomeSection else { return }
+
         if newSection == homeSection {
-            if homeSection == .movies { isShowingMoviePlayer = true }
-            if homeSection == .series { isShowingSeriesPlayer = true }
-            if isMiniPlayerPresented {
+            // Returning home: close the mini-player and show the item inline again.
+            if playerPresentation == .miniPlayer || miniPlayerController.isVisible {
                 miniPlayerController.close()
-                isMiniPlayerPresented = false
             }
-        } else if !isMiniPlayerPresented && !isPlayerFullscreen {
-            // Auto-pop playing video into floating PiP when leaving its section so audio is never orphaned.
-            miniPlayerController.show(appState: self)
-            isMiniPlayerPresented = true
-            _ = item
+            if playerPresentation != .fullscreen {
+                playerPresentation = .inline
+            }
+        } else if newSection != oldSection, playerPresentation == .inline {
+            // Leaving the home section: only active playback moves to the mini-player.
+            if isPlaybackActive {
+                presentMiniPlayer()
+            } else {
+                playerPresentation = .none
+            }
         }
     }
 
     func returnToPlayingSection() {
-        guard let home = activeItemHomeSection else { return }
-        if isMiniPlayerPresented {
-            miniPlayerController.close()
-            isMiniPlayerPresented = false
+        guard playerEngine.currentItem != nil, let home = activeItemHomeSection else { return }
+        if fullscreenController.isVisible {
+            fullscreenController.close()
         }
-        if home == .movies { isShowingMoviePlayer = true }
-        if home == .series { isShowingSeriesPlayer = true }
-        selectedSection = home
+        if playerPresentation == .miniPlayer || miniPlayerController.isVisible {
+            miniPlayerController.close()
+        }
+        playerPresentation = .inline
+        isStartingPlayback = true
+        if selectedSection != home {
+            selectedSection = home
+        }
+        isStartingPlayback = false
+    }
+
+    /// Hides the inline VOD player so the catalog grid can be browsed while playback continues.
+    func showCatalogGrid() {
+        guard playerPresentation == .inline else { return }
+        guard let item = playerEngine.currentItem else {
+            playerPresentation = .none
+            return
+        }
+        switch item.kind {
+        case .movie, .series:
+            if isPlaybackActive {
+                presentMiniPlayer()
+            } else {
+                playerPresentation = .none
+            }
+        case .live, .catchup:
+            break
+        }
     }
 
     func bestResumableEpisode(for seriesID: String) -> WatchHistoryEntry? {
@@ -419,7 +476,7 @@ final class AppState {
     func nextEpisodeForCurrentPlayback() -> VODEpisode? {
         guard let current = playerEngine.currentItem,
               current.kind == .series,
-              let details = activeSeriesDetails,
+              let details = playingSeriesDetails,
               let ep = details.allEpisodes.first(where: { $0.id == current.id }) else {
             return nil
         }
@@ -429,7 +486,7 @@ final class AppState {
     func previousEpisodeForCurrentPlayback() -> VODEpisode? {
         guard let current = playerEngine.currentItem,
               current.kind == .series,
-              let details = activeSeriesDetails,
+              let details = playingSeriesDetails,
               let ep = details.allEpisodes.first(where: { $0.id == current.id }) else {
             return nil
         }
@@ -437,18 +494,50 @@ final class AppState {
     }
 
     func playNextEpisode(_ episode: VODEpisode) {
-        guard let series = activeSeries else { return }
+        guard let series = playingSeries else { return }
         let item = episode.asPlayableItem(
             seriesName: series.name,
             fallbackPoster: series.coverURL,
             seriesID: series.id
         )
-        playItem(item, resume: false)
+        startPlayback(
+            item: item,
+            resume: false,
+            series: series,
+            details: playingSeriesDetails,
+            keepFullscreen: isPlayerFullscreen,
+            keepCurrentSurface: true
+        )
+    }
+
+    func playEpisode(
+        _ episode: VODEpisode,
+        in series: VODSeries,
+        details: VODSeriesDetails? = nil,
+        resume: Bool = true
+    ) {
+        let item = episode.asPlayableItem(
+            seriesName: series.name,
+            fallbackPoster: series.coverURL,
+            seriesID: series.id
+        )
+        startPlayback(item: item, resume: resume, series: series, details: details)
+    }
+
+    /// Fills in details for the currently playing series without changing playback context.
+    func loadPlayingSeriesDetails(_ details: VODSeriesDetails) {
+        guard let playing = playingSeries, playing.id == details.series.id else { return }
+        playingSeriesDetails = details
+    }
+
+    func dismissUpNext(forEpisodeID id: String) {
+        dismissedUpNextEpisodeID = id
     }
 
     private func handlePlaybackEnded(for item: PlayableItem) {
         guard settings.autoPlayNextEpisode,
               item.kind == .series,
+              dismissedUpNextEpisodeID != item.id,
               let next = nextEpisodeForCurrentPlayback() else {
             return
         }
@@ -739,26 +828,8 @@ final class AppState {
     // MARK: - Playback
 
     func playLiveChannel(_ channel: LiveChannel) {
-        selectedLiveChannelID = channel.id
-        isDockedPlayerDismissed = false
-        isShowingMoviePlayer = false
-        isShowingSeriesPlayer = false
-        if isMiniPlayerPresented && selectedSection != .liveTV {
-            miniPlayerController.close()
-            isMiniPlayerPresented = false
-        }
         let item = channel.asPlayableItem()
-        if settings.autoFallbackToExternalPlayer && item.isLikelyUnsupportedByAVPlayer {
-            openInExternalPlayer(item)
-            return
-        }
-        if selectedSection != .liveTV {
-            selectedSection = .liveTV
-        }
-        playerEngine.play(item: item, backend: settings.playbackBackend)
-        miniPlayerController.updateTitle(item.title)
-        recordHistory(for: item)
-        Task { _ = await loadShortEPG(for: channel) }
+        startPlayback(item: item, resume: false)
     }
 
     func playCatchup(channel: LiveChannel, program: EPGProgram) {
@@ -794,45 +865,113 @@ final class AppState {
             liveStreamID: channel.streamID,
             liveChannel: channel
         )
-        selectedSection = .liveTV
-        isDockedPlayerDismissed = false
-        playerEngine.play(item: item, backend: settings.playbackBackend)
-        miniPlayerController.updateTitle(item.title)
-        recordHistory(for: item)
+        startPlayback(item: item, resume: false)
     }
 
-    func playItem(_ item: PlayableItem, resume: Bool = true) {
+    func playItem(
+        _ item: PlayableItem,
+        resume: Bool = true,
+        series: VODSeries? = nil,
+        details: VODSeriesDetails? = nil
+    ) {
+        startPlayback(item: item, resume: resume, series: series, details: details)
+    }
+
+    /// Internal start path shared by every entry point that starts a new item.
+    private func startPlayback(
+        item: PlayableItem,
+        resume: Bool,
+        series: VODSeries? = nil,
+        details: VODSeriesDetails? = nil,
+        keepFullscreen: Bool = false,
+        keepCurrentSurface: Bool = false
+    ) {
         if settings.autoFallbackToExternalPlayer && item.isLikelyUnsupportedByAVPlayer {
             openInExternalPlayer(item)
             return
         }
-        isDockedPlayerDismissed = false
-        // Close any old PiP from another section when starting a new title in its own section.
-        if isMiniPlayerPresented {
-            miniPlayerController.close()
-            isMiniPlayerPresented = false
+        if playerEngine.isRecording {
+            pendingRecordingAction = { [weak self] in
+                self?.performStartPlayback(
+                    item: item,
+                    resume: resume,
+                    series: series,
+                    details: details,
+                    keepFullscreen: keepFullscreen,
+                    keepCurrentSurface: keepCurrentSurface
+                )
+            }
+            isRecordingStopConfirmationPresented = true
+            return
         }
-        switch item.kind {
-        case .live, .catchup:
-            isShowingMoviePlayer = false
-            isShowingSeriesPlayer = false
-            selectedSection = .liveTV
-        case .movie:
-            isShowingSeriesPlayer = false
-            isShowingMoviePlayer = true
-            selectedSection = .movies
-        case .series:
-            isShowingMoviePlayer = false
-            isShowingSeriesPlayer = true
-            selectedSection = .series
+        performStartPlayback(
+            item: item,
+            resume: resume,
+            series: series,
+            details: details,
+            keepFullscreen: keepFullscreen,
+            keepCurrentSurface: keepCurrentSurface
+        )
+    }
+
+    private func performStartPlayback(
+        item: PlayableItem,
+        resume: Bool,
+        series: VODSeries? = nil,
+        details: VODSeriesDetails? = nil,
+        keepFullscreen: Bool = false,
+        keepCurrentSurface: Bool = false
+    ) {
+        let home = homeSection(for: item)
+        let stayFullscreen = keepFullscreen && (playerPresentation == .fullscreen || fullscreenController.isVisible)
+        // Next/previous/auto-play started from the mini-player stays there instead of pulling
+        // the user back to the Series section.
+        let stayMiniPlayer = keepCurrentSurface && !stayFullscreen
+            && playerPresentation == .miniPlayer && selectedSection != home
+
+        // Close floating surfaces programmatically; playback continues into the new item.
+        if !stayMiniPlayer, playerPresentation == .miniPlayer || miniPlayerController.isVisible {
+            miniPlayerController.close()
+        }
+        if playerPresentation == .fullscreen && !stayFullscreen {
+            fullscreenController.close()
+        }
+
+        if item.kind == .series {
             lastActiveEpisodeID = item.id
-            if let sid = item.parentID, let match = series.first(where: { $0.id == sid }) {
-                if activeSeries?.id != match.id {
-                    activeSeries = match
-                    activeSeriesDetails = nil
+            if let series {
+                if playingSeries?.id != series.id {
+                    playingSeries = series
+                    playingSeriesDetails = (details?.series.id == series.id) ? details : nil
+                } else if let details, details.series.id == series.id {
+                    playingSeriesDetails = details
                 }
+            } else if let seriesID = item.parentID {
+                if playingSeries?.id != seriesID {
+                    playingSeries = self.series.first(where: { $0.id == seriesID })
+                    playingSeriesDetails = nil
+                }
+            } else {
+                playingSeries = nil
+                playingSeriesDetails = nil
             }
         }
+
+        if dismissedUpNextEpisodeID != item.id {
+            dismissedUpNextEpisodeID = nil
+        }
+
+        // Switch to the new item's home section without reacting to the outgoing item.
+        isStartingPlayback = true
+        if selectedSection != home && !stayMiniPlayer {
+            selectedSection = home
+        }
+        isStartingPlayback = false
+
+        if item.kind == .live, let channel = item.liveChannel {
+            selectedLiveChannelID = channel.id
+        }
+
         let resumePos = resume ? historyEntry(for: item.id).flatMap { $0.canResume ? $0.playbackPosition : nil } : nil
         // Prefer local offline copy if this movie/episode was downloaded.
         let effectiveItem: PlayableItem
@@ -852,9 +991,30 @@ final class AppState {
         } else {
             effectiveItem = item
         }
+
+        // The user confirmed ending any active recording before reaching here.
+        if playerEngine.isRecording {
+            playerEngine.stopRecording()
+        }
+
         playerEngine.play(item: effectiveItem, backend: settings.playbackBackend, resumeAt: resumePos)
         miniPlayerController.updateTitle(item.title)
         recordHistory(for: item)
+
+        if stayFullscreen {
+            playerPresentation = .fullscreen
+            if !fullscreenController.isVisible {
+                fullscreenController.show(appState: self, onScreen: mainAppWindow()?.screen)
+            }
+        } else if stayMiniPlayer {
+            presentMiniPlayer()
+        } else {
+            playerPresentation = .inline
+        }
+
+        if item.kind == .live, let channel = item.liveChannel {
+            Task { _ = await loadShortEPG(for: channel) }
+        }
     }
 
     func startLiveRecording(limit: RecordingLimit) {
@@ -894,13 +1054,11 @@ final class AppState {
             kind: .movie,
             containerExtension: url.pathExtension
         )
-        playItem(item, resume: true)
+        startPlayback(item: item, resume: true)
     }
 
     func closeInlineVODPlayer() {
         stopPlayback()
-        isShowingMoviePlayer = false
-        isShowingSeriesPlayer = false
     }
 
     func stepLiveChannel(by delta: Int) {
@@ -978,16 +1136,16 @@ final class AppState {
     }
 
     func toggleMiniPlayer() {
-        if isMiniPlayerPresented {
-            miniPlayerController.close()
-            isMiniPlayerPresented = false
-        } else {
-            if isPlayerFullscreen {
-                exitPlayerFullscreen()
-            }
-            isDockedPlayerDismissed = false
-            miniPlayerController.show(appState: self)
-            isMiniPlayerPresented = true
+        guard playerEngine.currentItem != nil else { return }
+        switch playerPresentation {
+        case .miniPlayer:
+            // Closing the mini-player from elsewhere returns home instead of orphaning audio.
+            returnToPlayingSection()
+        case .fullscreen:
+            exitPlayerFullscreen()
+            presentMiniPlayer()
+        case .inline, .none:
+            presentMiniPlayer()
         }
     }
 
@@ -1001,41 +1159,141 @@ final class AppState {
 
     func enterPlayerFullscreen() {
         guard playerEngine.currentItem != nil else { return }
-        if isMiniPlayerPresented {
+        if playerPresentation == .miniPlayer || miniPlayerController.isVisible {
             miniPlayerController.close()
-            isMiniPlayerPresented = false
         }
-        isPlayerFullscreen = true
-        didEnterNativeFullscreenForPlayer = false
+        playerPresentation = .fullscreen
         fullscreenController.show(appState: self, onScreen: mainAppWindow()?.screen)
     }
 
     func exitPlayerFullscreen() {
-        guard isPlayerFullscreen || fullscreenController.isVisible else { return }
-        isPlayerFullscreen = false
-        didEnterNativeFullscreenForPlayer = false
+        guard playerPresentation == .fullscreen || fullscreenController.isVisible else { return }
         fullscreenController.close()
+        restorePresentationAfterFullscreen()
     }
 
     func handleWindowWillExitFullScreen() {
         if isPlayerFullscreen {
             exitPlayerFullscreen()
         }
-        didEnterNativeFullscreenForPlayer = false
     }
 
     func stopPlayback() {
-        if isPlayerFullscreen {
-            exitPlayerFullscreen()
+        if playerEngine.isRecording {
+            pendingRecordingAction = { [weak self] in
+                self?.stopPlaybackImmediately()
+            }
+            isRecordingStopConfirmationPresented = true
+            return
         }
-        if isMiniPlayerPresented {
+        stopPlaybackImmediately()
+    }
+
+    private func stopPlaybackImmediately() {
+        if fullscreenController.isVisible || playerPresentation == .fullscreen {
+            fullscreenController.close()
+        }
+        if miniPlayerController.isVisible || playerPresentation == .miniPlayer {
             miniPlayerController.close()
-            isMiniPlayerPresented = false
         }
-        isDockedPlayerDismissed = false
-        isShowingMoviePlayer = false
-        isShowingSeriesPlayer = false
+        playerPresentation = .none
         playerEngine.stop()
+    }
+
+    // MARK: - Recording Confirmation
+
+    func confirmRecordingStopAndContinue() {
+        let action = pendingRecordingAction
+        pendingRecordingAction = nil
+        isRecordingStopConfirmationPresented = false
+        action?()
+    }
+
+    func cancelRecordingStopConfirmation() {
+        pendingRecordingAction = nil
+        isRecordingStopConfirmationPresented = false
+    }
+
+    // MARK: - AppState-routed playback controls
+
+    func resumePlayback() {
+        guard playerEngine.currentItem != nil else { return }
+        presentSurfaceIfNeededBeforeResume()
+        playerEngine.play()
+    }
+
+    func pausePlayback() {
+        playerEngine.pause()
+    }
+
+    func togglePlayback() {
+        guard playerEngine.currentItem != nil else { return }
+        if !playerEngine.isPlaying {
+            presentSurfaceIfNeededBeforeResume()
+        }
+        playerEngine.togglePlayPause()
+    }
+
+    private func presentSurfaceIfNeededBeforeResume() {
+        guard playerEngine.currentItem != nil, playerPresentation == .none else { return }
+        guard let home = activeItemHomeSection else { return }
+        if selectedSection == home {
+            playerPresentation = .inline
+        } else {
+            presentMiniPlayer()
+        }
+    }
+
+    private func presentMiniPlayer() {
+        guard let item = playerEngine.currentItem else { return }
+        playerPresentation = .miniPlayer
+        miniPlayerController.show(appState: self)
+        miniPlayerController.updateTitle(item.title)
+    }
+
+    private func restorePresentationAfterFullscreen() {
+        guard playerEngine.currentItem != nil, let home = activeItemHomeSection else {
+            playerPresentation = .none
+            return
+        }
+        if selectedSection == home {
+            playerPresentation = .inline
+        } else if isPlaybackActive {
+            presentMiniPlayer()
+        } else {
+            playerPresentation = .none
+        }
+    }
+
+    private func handleMiniPlayerUserCloseRequest() -> Bool {
+        guard playerPresentation == .miniPlayer else { return true }
+        if playerEngine.isRecording {
+            pendingRecordingAction = { [weak self] in
+                self?.finishMiniPlayerUserClose()
+            }
+            isRecordingStopConfirmationPresented = true
+            return false
+        }
+        return true
+    }
+
+    private func handleMiniPlayerClosedByUser() {
+        guard playerPresentation == .miniPlayer else { return }
+        playerPresentation = .none
+        playerEngine.stop()
+    }
+
+    private func finishMiniPlayerUserClose() {
+        if miniPlayerController.isVisible || playerPresentation == .miniPlayer {
+            miniPlayerController.close()
+        }
+        playerPresentation = .none
+        playerEngine.stop()
+    }
+
+    private func handleFullscreenWindowClosed() {
+        guard playerPresentation == .fullscreen else { return }
+        restorePresentationAfterFullscreen()
     }
 
     private func mainAppWindow() -> NSWindow? {

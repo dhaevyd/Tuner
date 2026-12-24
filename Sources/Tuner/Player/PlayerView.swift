@@ -96,9 +96,6 @@ struct PlayerStageView: View {
     @State private var pendingSingleTapTask: Task<Void, Never>?
     @State private var tapFeedbackIcon: String?
     @State private var tapFeedbackTask: Task<Void, Never>?
-    @State private var osdMessage: (icon: String, text: String)?
-    @State private var osdTask: Task<Void, Never>?
-    @State private var dismissedUpNextForEpisodeID: String?
     @State private var showStats = false
     @State private var showRecordPopover = false
     @State private var isScrubbing = false
@@ -131,7 +128,7 @@ struct PlayerStageView: View {
                         .onTapGesture(count: 2) {
                             pendingSingleTapTask?.cancel()
                             pendingSingleTapTask = nil
-                            if surface == .docked || surface == .miniPlayer {
+                            if surface == .miniPlayer {
                                 state.returnToPlayingSection()
                             } else {
                                 toggleFullscreen()
@@ -159,7 +156,7 @@ struct PlayerStageView: View {
                         .help("Back 10 seconds")
 
                         Button {
-                            engine.togglePlayPause()
+                            state.togglePlayback()
                             revealControls()
                         } label: {
                             Image(systemName: engine.isPlaying ? "pause.fill" : "play.fill")
@@ -205,7 +202,7 @@ struct PlayerStageView: View {
                     .animation(.easeInOut(duration: 0.18), value: centerControlsHovered)
                 }
 
-                if let feedbackIcon = tapFeedbackIcon {
+                if isSurfaceOwner, let feedbackIcon = tapFeedbackIcon {
                     Image(systemName: feedbackIcon)
                         .font(.system(size: isCompact ? 22 : 30, weight: .semibold))
                         .foregroundStyle(.white)
@@ -216,7 +213,7 @@ struct PlayerStageView: View {
                         .transition(.scale(scale: 0.8).combined(with: .opacity))
                 }
 
-                if let osd = osdMessage {
+                if isSurfaceOwner, let osd = engine.osdMessage {
                     VStack {
                         HStack(spacing: 8) {
                             Image(systemName: osd.icon)
@@ -234,9 +231,11 @@ struct PlayerStageView: View {
                     }
                     .allowsHitTesting(false)
                     .transition(.opacity.combined(with: .move(edge: .top)))
+                    .id(osd.id)
                 }
 
-                if !isCompact,
+                if isSurfaceOwner,
+                   !isCompact,
                    let nextEp = upcomingNextEpisode(for: item) {
                     VStack {
                         Spacer()
@@ -250,25 +249,36 @@ struct PlayerStageView: View {
                     .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
 
-                if !isSurfaceOwner && surface == .inline && state.isMiniPlayerPresented {
-                    VStack(spacing: 12) {
-                        Image(systemName: "pip.fill")
-                            .font(.system(size: 36, weight: .light))
-                            .foregroundStyle(.secondary)
-                        Text("Playing in Picture-in-Picture")
-                            .font(.headline)
-                            .foregroundStyle(.secondary)
-                        Button("Return to Window") {
-                            state.toggleMiniPlayer()
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
-                } else {
+                if isSurfaceOwner {
                     statusOverlay(for: item)
 
                     if shouldDisplayHUD {
                         hudOverlay(for: item)
                             .transition(.opacity.animation(.easeInOut(duration: 0.2)))
+                    }
+                } else if surface == .inline {
+                    if state.isMiniPlayerPresented {
+                        VStack(spacing: 12) {
+                            Image(systemName: "pip.fill")
+                                .font(.system(size: 36, weight: .light))
+                                .foregroundStyle(.secondary)
+                            Text("Playing in Picture-in-Picture")
+                                .font(.headline)
+                                .foregroundStyle(.secondary)
+                            Button("Return to Window") {
+                                state.toggleMiniPlayer()
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                    } else {
+                        VStack(spacing: 12) {
+                            Image(systemName: "play.tv")
+                                .font(.system(size: 46, weight: .light))
+                                .foregroundStyle(.secondary)
+                            Text("Select a channel or title to start watching")
+                                .font(.headline)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
             } else {
@@ -304,16 +314,13 @@ struct PlayerStageView: View {
         }
         .onAppear {
             revealControls()
-            engine.onOSDMessage = { icon, text in
-                showOSD(icon: icon, text: text)
-            }
         }
         .onDisappear {
             hideTask?.cancel()
             pendingSingleTapTask?.cancel()
             tapFeedbackTask?.cancel()
-            osdTask?.cancel()
         }
+        .animation(.easeInOut(duration: 0.16), value: engine.osdMessage)
         .onChange(of: engine.status) { _, newStatus in
             if newStatus == .playing {
                 scheduleHide()
@@ -430,7 +437,7 @@ struct PlayerStageView: View {
         VStack(spacing: 0) {
             // Top bar
             HStack(spacing: 10) {
-                if surface != .miniPlayer && surface != .docked {
+                if surface != .miniPlayer {
                     Button {
                         handleBackAction(for: item)
                     } label: {
@@ -551,7 +558,7 @@ struct PlayerStageView: View {
                     .help("Open in External Player (IINA / VLC / mpv)")
                 }
 
-                if surface == .docked || surface == .miniPlayer {
+                if surface == .miniPlayer {
                     Button {
                         state.returnToPlayingSection()
                     } label: {
@@ -666,7 +673,7 @@ struct PlayerStageView: View {
                     }
 
                     Button {
-                        engine.togglePlayPause()
+                        state.togglePlayback()
                     } label: {
                         Image(systemName: engine.isPlaying ? "pause.fill" : "play.fill")
                             .font(.system(size: 16))
@@ -976,7 +983,7 @@ struct PlayerStageView: View {
             switch engine.status {
             case .playing, .paused, .buffering:
                 let willPause = engine.isPlaying
-                engine.togglePlayPause()
+                state.togglePlayback()
                 showTapFeedback(icon: willPause ? "pause.fill" : "play.fill")
                 revealControls()
             default:
@@ -988,7 +995,7 @@ struct PlayerStageView: View {
     private func upcomingNextEpisode(for item: PlayableItem) -> VODEpisode? {
         guard state.settings.autoPlayNextEpisode,
               item.kind == .series,
-              dismissedUpNextForEpisodeID != item.id,
+              state.dismissedUpNextEpisodeID != item.id,
               engine.duration > 60,
               engine.currentTime >= engine.duration - 25 else {
             return nil
@@ -1004,7 +1011,9 @@ struct PlayerStageView: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button {
-                    dismissedUpNextForEpisodeID = engine.currentItem?.id
+                    if let currentID = engine.currentItem?.id {
+                        state.dismissUpNext(forEpisodeID: currentID)
+                    }
                 } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 10, weight: .bold))
@@ -1029,7 +1038,9 @@ struct PlayerStageView: View {
                 .controlSize(.small)
 
                 Button("Cancel") {
-                    dismissedUpNextForEpisodeID = engine.currentItem?.id
+                    if let currentID = engine.currentItem?.id {
+                        state.dismissUpNext(forEpisodeID: currentID)
+                    }
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -1043,20 +1054,6 @@ struct PlayerStageView: View {
                 .strokeBorder(.white.opacity(0.18), lineWidth: 1)
         )
         .shadow(color: .black.opacity(0.55), radius: 16, y: 8)
-    }
-
-    private func showOSD(icon: String, text: String) {
-        osdTask?.cancel()
-        withAnimation(.easeOut(duration: 0.15)) {
-            osdMessage = (icon, text)
-        }
-        osdTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 1_200_000_000)
-            guard !Task.isCancelled else { return }
-            withAnimation(.easeIn(duration: 0.2)) {
-                osdMessage = nil
-            }
-        }
     }
 
     private func showTapFeedback(icon: String) {

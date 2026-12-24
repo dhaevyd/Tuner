@@ -15,24 +15,9 @@ struct MainView: View {
                     SidebarView()
                         .navigationSplitViewColumnWidth(min: 210, ideal: 240, max: 300)
                 } detail: {
-                    ZStack(alignment: .bottomTrailing) {
-                        detailContent
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .background(Color(nsColor: NSColor(calibratedRed: 0.06, green: 0.065, blue: 0.08, alpha: 1)))
-
-                        if state.shouldShowDockedPlayer {
-                            PlayerStageView(isCompact: true, surface: .docked)
-                                .frame(width: 340, height: 191)
-                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .strokeBorder(.white.opacity(0.18), lineWidth: 1)
-                                )
-                                .shadow(color: .black.opacity(0.6), radius: 18, y: 8)
-                                .padding(18)
-                                .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .bottomTrailing)))
-                        }
-                    }
+                    detailContent
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color(nsColor: NSColor(calibratedRed: 0.06, green: 0.065, blue: 0.08, alpha: 1)))
                 }
                 .searchable(
                     text: $bindable.searchQuery,
@@ -113,12 +98,21 @@ struct MainView: View {
             NewPlaylistSheet(initialItem: state.pendingPlaylistItem)
                 .environment(state)
         }
+        .alert("Stop Recording?", isPresented: $bindable.isRecordingStopConfirmationPresented) {
+            Button("Stop Recording and Continue", role: .destructive) {
+                state.confirmRecordingStopAndContinue()
+            }
+            Button("Cancel", role: .cancel) {
+                state.cancelRecordingStopConfirmation()
+            }
+        } message: {
+            Text("A live recording is in progress. Continuing will end the recording and save what has been recorded so far.")
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.willExitFullScreenNotification)) { _ in
             state.handleWindowWillExitFullScreen()
         }
         .animation(.easeInOut(duration: 0.2), value: state.errorMessage)
         .animation(.easeInOut(duration: 0.2), value: state.bannerMessage)
-        .animation(.easeInOut(duration: 0.2), value: state.shouldShowDockedPlayer)
     }
 
     @ViewBuilder

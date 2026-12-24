@@ -53,10 +53,7 @@ struct SidebarView: View {
                             isSelected: state.selectedMovieCategoryID == nil
                         ) {
                             state.selectedMovieCategoryID = nil
-                            if state.isShowingMoviePlayer && !state.isMiniPlayerPresented && state.playerEngine.currentItem != nil {
-                                state.toggleMiniPlayer()
-                            }
-                            state.isShowingMoviePlayer = false
+                            state.showCatalogGrid()
                         }
                         ForEach(state.sortedMovieCategories) { cat in
                             let count = state.movies.filter { $0.categoryID == cat.id }.count
@@ -67,10 +64,7 @@ struct SidebarView: View {
                                     isSelected: state.selectedMovieCategoryID == cat.id
                                 ) {
                                     state.selectedMovieCategoryID = cat.id
-                                    if state.isShowingMoviePlayer && !state.isMiniPlayerPresented && state.playerEngine.currentItem != nil {
-                                        state.toggleMiniPlayer()
-                                    }
-                                    state.isShowingMoviePlayer = false
+                                    state.showCatalogGrid()
                                 }
                             }
                         }
@@ -83,10 +77,7 @@ struct SidebarView: View {
                             isSelected: state.selectedSeriesCategoryID == nil
                         ) {
                             state.selectedSeriesCategoryID = nil
-                            if state.isShowingSeriesPlayer && !state.isMiniPlayerPresented && state.playerEngine.currentItem != nil {
-                                state.toggleMiniPlayer()
-                            }
-                            state.isShowingSeriesPlayer = false
+                            state.showCatalogGrid()
                         }
                         ForEach(state.sortedSeriesCategories) { cat in
                             let count = state.series.filter { $0.categoryID == cat.id }.count
@@ -97,10 +88,7 @@ struct SidebarView: View {
                                     isSelected: state.selectedSeriesCategoryID == cat.id
                                 ) {
                                     state.selectedSeriesCategoryID = cat.id
-                                    if state.isShowingSeriesPlayer && !state.isMiniPlayerPresented && state.playerEngine.currentItem != nil {
-                                        state.toggleMiniPlayer()
-                                    }
-                                    state.isShowingSeriesPlayer = false
+                                    state.showCatalogGrid()
                                 }
                             }
                         }

@@ -4,13 +4,18 @@ import SwiftUI
 @MainActor
 final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
     private var panel: NSPanel?
-    var onClose: (() -> Void)?
+    private var isProgrammaticClose = false
+    /// Asked before the user closes the panel; return false to keep it open.
+    var onUserCloseRequest: (() -> Bool)?
+    /// Called after the user closes the panel with its close button.
+    var onUserClose: (() -> Void)?
 
     var isVisible: Bool {
         panel?.isVisible ?? false
     }
 
     func show(appState: AppState) {
+        isProgrammaticClose = false
         if let existing = panel {
             existing.title = appState.playerEngine.currentItem?.title ?? "Tuner Mini-Player"
             existing.makeKeyAndOrderFront(nil)
@@ -67,12 +72,23 @@ final class MiniPlayerWindowController: NSObject, NSWindowDelegate {
     }
 
     func close() {
-        panel?.close()
-        panel = nil
+        guard let panel else { return }
+        isProgrammaticClose = true
+        panel.close()
+        self.panel = nil
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if isProgrammaticClose { return true }
+        return onUserCloseRequest?() ?? true
     }
 
     func windowWillClose(_ notification: Notification) {
         panel = nil
-        onClose?()
+        if isProgrammaticClose {
+            isProgrammaticClose = false
+            return
+        }
+        onUserClose?()
     }
 }

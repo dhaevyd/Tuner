@@ -37,7 +37,7 @@ struct TunerApp: App {
 
             CommandMenu("Playback") {
                 Button(appState.playerEngine.isPlaying ? "Pause" : "Play") {
-                    appState.playerEngine.togglePlayPause()
+                    appState.togglePlayback()
                 }
                 .keyboardShortcut(.space, modifiers: [])
 

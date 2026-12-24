@@ -25,15 +25,15 @@ struct SeriesView: View {
                             .frame(minHeight: 320, maxHeight: .infinity)
                             .layoutPriority(1)
 
-                        if let activeSeries = state.activeSeries {
+                        if let playingSeries = state.playingSeries {
                             Divider()
-                            seriesEpisodesDrawer(for: activeSeries)
+                            seriesEpisodesDrawer(for: playingSeries)
                                 .frame(height: 196)
-                                .task(id: activeSeries.id) {
-                                    if state.activeSeriesDetails?.series.id != activeSeries.id {
+                                .task(id: playingSeries.id) {
+                                    if state.playingSeriesDetails?.series.id != playingSeries.id {
                                         isLoadingDrawerEpisodes = true
-                                        if let loaded = try? await state.fetchSeriesDetails(for: activeSeries) {
-                                            state.activeSeriesDetails = loaded
+                                        if let loaded = try? await state.fetchSeriesDetails(for: playingSeries) {
+                                            state.loadPlayingSeriesDetails(loaded)
                                             if let playingID = state.playerEngine.currentItem?.id,
                                                let matchEp = loaded.allEpisodes.first(where: { $0.id == playingID }) {
                                                 playerSeason = matchEp.seasonNumber
@@ -42,7 +42,7 @@ struct SeriesView: View {
                                             }
                                         }
                                         isLoadingDrawerEpisodes = false
-                                    } else if let details = state.activeSeriesDetails,
+                                    } else if let details = state.playingSeriesDetails,
                                               let playingID = state.playerEngine.currentItem?.id,
                                               let matchEp = details.allEpisodes.first(where: { $0.id == playingID }) {
                                         playerSeason = matchEp.seasonNumber
@@ -170,10 +170,7 @@ struct SeriesView: View {
                         )
                         .contentShape(Rectangle())
                         .onTapGesture {
-                            if let show = pair.series {
-                                state.activeSeries = show
-                            }
-                            state.playItem(pair.entry.item, resume: true)
+                            state.playItem(pair.entry.item, resume: true, series: pair.series)
                         }
                     }
                 }
@@ -259,8 +256,7 @@ struct SeriesView: View {
                         .contextMenu {
                             if let resumeEntry = state.bestResumableEpisode(for: show.id) {
                                 Button {
-                                    state.activeSeries = show
-                                    state.playItem(resumeEntry.item, resume: true)
+                                    state.playItem(resumeEntry.item, resume: true, series: show)
                                 } label: {
                                     Label("Resume \(resumeEntry.item.title)", systemImage: "play.fill")
                                 }
@@ -283,7 +279,7 @@ struct SeriesView: View {
                         .listRowInsets(EdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8))
                         .listRowBackground(
                             RoundedRectangle(cornerRadius: 8)
-                                .fill(state.activeSeries?.id == show.id ? Color.accentColor.opacity(0.22) : Color.clear)
+                                .fill(state.playingSeries?.id == show.id ? Color.accentColor.opacity(0.22) : Color.clear)
                                 .padding(.horizontal, 4)
                         )
                 }
@@ -294,7 +290,7 @@ struct SeriesView: View {
     }
 
     private func seriesListRow(_ show: VODSeries) -> some View {
-        let selected = state.activeSeries?.id == show.id
+        let selected = state.playingSeries?.id == show.id
         let resumeEntry = state.bestResumableEpisode(for: show.id)
 
         return HStack(spacing: 10) {
@@ -340,19 +336,13 @@ struct SeriesView: View {
         .padding(.vertical, 3)
         .contentShape(Rectangle())
         .onTapGesture {
-            if state.activeSeries?.id != show.id {
-                // Changing the series ends the previous episode before loading
-                // the new show's season and episode list.
-                state.stopPlayback()
-                state.activeSeries = show
-                state.activeSeriesDetails = nil
-            }
+            // Browsing another show must not interrupt the one that is playing.
             selectedSeries = show
         }
     }
 
     private func seriesEpisodesDrawer(for series: VODSeries) -> some View {
-        let details = state.activeSeriesDetails?.series.id == series.id ? state.activeSeriesDetails : nil
+        let details = state.playingSeriesDetails?.series.id == series.id ? state.playingSeriesDetails : nil
         let seasons = details?.sortedSeasonNumbers ?? []
         let episodes = details?.seasons[playerSeason] ?? []
 
@@ -442,6 +432,7 @@ struct SeriesView: View {
         let isPlaying = state.playerEngine.currentItem?.id == episode.id ||
             (state.playerEngine.currentItem == nil && state.lastActiveEpisodeID == episode.id)
         let entry = state.historyEntry(for: episode.id)
+        let details = state.playingSeriesDetails?.series.id == series.id ? state.playingSeriesDetails : nil
 
         return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
@@ -495,16 +486,15 @@ struct SeriesView: View {
         )
         .contentShape(Rectangle())
         .onTapGesture {
-            let item = episode.asPlayableItem(seriesName: series.name, fallbackPoster: series.coverURL, seriesID: series.id)
-            state.playItem(item, resume: true)
+            state.playEpisode(episode, in: series, details: details, resume: true)
         }
         .contextMenu {
             Button(entry?.canResume == true ? "Resume Episode" : "Play Episode") {
-                state.playItem(episode.asPlayableItem(seriesName: series.name, fallbackPoster: series.coverURL, seriesID: series.id), resume: true)
+                state.playEpisode(episode, in: series, details: details, resume: true)
             }
             if entry?.canResume == true {
                 Button("Start Over") {
-                    state.playItem(episode.asPlayableItem(seriesName: series.name, fallbackPoster: series.coverURL, seriesID: series.id), resume: false)
+                    state.playEpisode(episode, in: series, details: details, resume: false)
                 }
             }
             Button("Open in External Player") {
@@ -588,7 +578,7 @@ struct SeriesDetailSheet: View {
                     }
                     if let resumeEntry = state.bestResumableEpisode(for: series.id) {
                         Button {
-                            state.playItem(resumeEntry.item, resume: true)
+                            state.playItem(resumeEntry.item, resume: true, series: series, details: details)
                             closeSheet()
                         } label: {
                             Label("Resume \(resumeEntry.item.title)", systemImage: "play.fill")
@@ -636,8 +626,6 @@ struct SeriesDetailSheet: View {
             do {
                 let loaded = try await state.fetchSeriesDetails(for: series)
                 details = loaded
-                state.activeSeries = series
-                state.activeSeriesDetails = loaded
                 if let first = loaded.sortedSeasonNumbers.first {
                     selectedSeason = first
                 }
@@ -717,7 +705,7 @@ struct SeriesDetailSheet: View {
             .help(dlEntry?.status == .completed ? "Downloaded" : "Download Episode")
 
             Button {
-                state.playItem(epItem, resume: true)
+                state.playEpisode(episode, in: series, details: details, resume: true)
                 closeSheet()
             } label: {
                 if let entry, entry.canResume {
@@ -734,12 +722,12 @@ struct SeriesDetailSheet: View {
         .padding(.vertical, 4)
         .contextMenu {
             Button(entry?.canResume == true ? "Resume Episode" : "Play Episode") {
-                state.playItem(episode.asPlayableItem(seriesName: series.name, fallbackPoster: series.coverURL, seriesID: series.id), resume: true)
+                state.playEpisode(episode, in: series, details: details, resume: true)
                 closeSheet()
             }
             if entry?.canResume == true {
                 Button("Start Over") {
-                    state.playItem(episode.asPlayableItem(seriesName: series.name, fallbackPoster: series.coverURL, seriesID: series.id), resume: false)
+                    state.playEpisode(episode, in: series, details: details, resume: false)
                     closeSheet()
                 }
             }

@@ -164,8 +164,11 @@ final class PlayerEngine {
 
     var onProgressUpdate: ((PlayableItem, TimeInterval, TimeInterval) -> Void)?
     var onPlaybackEnded: ((PlayableItem) -> Void)?
-    var onOSDMessage: ((String, String) -> Void)?
     var onRecordingSaved: ((URL, String, String, TimeInterval) -> Void)?
+    /// Observable transient message displayed by whichever stage currently owns the video surface.
+    var osdMessage: OSDMessage?
+    @ObservationIgnored private var nextOSDMessageID = 0
+    @ObservationIgnored private var osdDismissTask: Task<Void, Never>?
 
     let mediaSession = MediaSessionController()
 
@@ -319,6 +322,7 @@ final class PlayerEngine {
 
     deinit {
         diagnosticsTask?.cancel()
+        osdDismissTask?.cancel()
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
         }
@@ -445,7 +449,7 @@ final class PlayerEngine {
 
     func toggleMute() {
         isMuted.toggle()
-        onOSDMessage?(isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill", isMuted ? "Muted" : "Unmuted")
+        postOSDMessage(icon: isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill", text: isMuted ? "Muted" : "Unmuted")
     }
 
     func seek(to seconds: TimeInterval) {
@@ -469,14 +473,14 @@ final class PlayerEngine {
         guard isSeekable else { return }
         seek(to: currentTime + delta)
         let label = delta > 0 ? "+\(Int(delta))s" : "\(Int(delta))s"
-        onOSDMessage?(delta > 0 ? "goforward.10" : "gobackward.10", label)
+        postOSDMessage(icon: delta > 0 ? "goforward.10" : "gobackward.10", text: label)
     }
 
     func cycleAspectRatio() {
         let all = AspectRatioMode.allCases
         if let idx = all.firstIndex(of: aspectRatio) {
             aspectRatio = all[(idx + 1) % all.count]
-            onOSDMessage?("aspectratio", "Aspect: \(aspectRatio.label)")
+            postOSDMessage(icon: "aspectratio", text: "Aspect: \(aspectRatio.label)")
         }
     }
 
@@ -484,7 +488,7 @@ final class PlayerEngine {
         guard let item = currentItem, !item.isLive else { return }
         playbackRate = rate
         let formatted = rate == floor(rate) ? String(format: "%.0f×", rate) : String(format: "%.2g×", rate)
-        onOSDMessage?("speedometer", "Speed: \(formatted)")
+        postOSDMessage(icon: "speedometer", text: "Speed: \(formatted)")
     }
 
     func startRecording(toDirectory directory: URL, title: String, channelName: String, limitSeconds: TimeInterval?) {
@@ -495,7 +499,7 @@ final class PlayerEngine {
         recordingLimitSeconds = limitSeconds
         isRecording = true
         vlcPlayer.startRecording(atPath: directory.path)
-        onOSDMessage?("record.circle.fill", "Recording Started")
+        postOSDMessage(icon: "record.circle.fill", text: "Recording Started")
 
         recordingTimerTask?.cancel()
         recordingTimerTask = Task { @MainActor [weak self] in
@@ -515,7 +519,19 @@ final class PlayerEngine {
         guard isRecording else { return }
         recordingTimerTask?.cancel()
         vlcPlayer.stopRecording()
-        onOSDMessage?("stop.circle.fill", "Recording Saved")
+        postOSDMessage(icon: "stop.circle.fill", text: "Recording Saved")
+    }
+
+    func postOSDMessage(icon: String, text: String) {
+        nextOSDMessageID += 1
+        let message = OSDMessage(id: nextOSDMessageID, icon: icon, text: text)
+        osdMessage = message
+        osdDismissTask?.cancel()
+        osdDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            guard let self, !Task.isCancelled, self.osdMessage?.id == message.id else { return }
+            self.osdMessage = nil
+        }
     }
 
     private func syncNowPlaying() {
