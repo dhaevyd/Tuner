@@ -243,7 +243,8 @@ struct PlaylistsView: View {
                                 CachedImageView(
                                     url: item.artworkURL,
                                     fallbackText: String(item.title.prefix(2)).uppercased(),
-                                    cornerRadius: 6
+                                    cornerRadius: 6,
+                                    targetSize: CGSize(width: 44, height: 36)
                                 )
                                 .frame(width: 44, height: 36)
 
@@ -352,8 +353,12 @@ struct FavoritesView: View {
                             LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 12)], spacing: 12) {
                                 ForEach(favChannels) { channel in
                                     HStack(spacing: 10) {
-                                        CachedImageView(url: channel.logoURL, fallbackText: channel.initials)
-                                            .frame(width: 42, height: 42)
+                                        CachedImageView(
+                                            url: channel.logoURL,
+                                            fallbackText: channel.initials,
+                                            targetSize: CGSize(width: 42, height: 42)
+                                        )
+                                        .frame(width: 42, height: 42)
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text(channel.name)
                                                 .font(.callout.weight(.medium))
@@ -410,8 +415,14 @@ struct FavoritesView: View {
                             LazyVGrid(columns: [GridItem(.adaptive(minimum: 150, maximum: 180), spacing: 14)], spacing: 14) {
                                 ForEach(favMovies) { movie in
                                     VStack(alignment: .leading, spacing: 6) {
-                                        CachedImageView(url: movie.posterURL, fallbackText: movie.name, contentMode: .fill, cornerRadius: 10)
-                                            .aspectRatio(2 / 3, contentMode: .fit)
+                                        CachedImageView(
+                                            url: movie.posterURL,
+                                            fallbackText: movie.name,
+                                            contentMode: .fill,
+                                            cornerRadius: 10,
+                                            targetSize: CGSize(width: 180, height: 270)
+                                        )
+                                        .aspectRatio(2 / 3, contentMode: .fit)
                                         Text(movie.name).font(.callout.weight(.medium)).lineLimit(1)
                                     }
                                     .contentShape(Rectangle())
@@ -443,8 +454,14 @@ struct FavoritesView: View {
                             LazyVGrid(columns: [GridItem(.adaptive(minimum: 150, maximum: 180), spacing: 14)], spacing: 14) {
                                 ForEach(favSeries) { show in
                                     VStack(alignment: .leading, spacing: 6) {
-                                        CachedImageView(url: show.coverURL, fallbackText: show.name, contentMode: .fill, cornerRadius: 10)
-                                            .aspectRatio(2 / 3, contentMode: .fit)
+                                        CachedImageView(
+                                            url: show.coverURL,
+                                            fallbackText: show.name,
+                                            contentMode: .fill,
+                                            cornerRadius: 10,
+                                            targetSize: CGSize(width: 180, height: 270)
+                                        )
+                                        .aspectRatio(2 / 3, contentMode: .fit)
                                         Text(show.name).font(.callout.weight(.medium)).lineLimit(1)
                                     }
                                     .contentShape(Rectangle())
@@ -532,7 +549,8 @@ struct DownloadsView: View {
             CachedImageView(
                 url: entry.item.artworkURL,
                 fallbackText: String(entry.item.title.prefix(2)).uppercased(),
-                cornerRadius: 6
+                cornerRadius: 6,
+                targetSize: CGSize(width: 44, height: 38)
             )
             .frame(width: 44, height: 38)
 
@@ -705,7 +723,8 @@ struct RecentsView: View {
                         CachedImageView(
                             url: entry.item.artworkURL,
                             fallbackText: String(entry.item.title.prefix(2)).uppercased(),
-                            cornerRadius: 6
+                            cornerRadius: 6,
+                            targetSize: CGSize(width: 48, height: 38)
                         )
                         .frame(width: 48, height: 38)
 

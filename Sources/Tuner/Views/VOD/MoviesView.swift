@@ -40,13 +40,26 @@ struct MoviesView: View {
                 Divider()
 
                 if state.filteredMovies.isEmpty {
-                    EmptyStateView(
-                        systemImage: "film",
-                        title: state.movies.isEmpty ? "No Movies Found" : "No Matching Movies",
-                        message: state.movies.isEmpty
-                            ? "Refresh your Xtream account to load VOD movies."
-                            : "Try a different search or category."
-                    )
+                    switch state.catalogSectionState(for: .movies) {
+                    case .loading:
+                        CatalogSkeletonGrid(columns: columns)
+                    case .failed(let message):
+                        EmptyStateView(
+                            systemImage: "exclamationmark.triangle",
+                            title: "Couldn't Load Movies",
+                            message: message,
+                            actionTitle: "Retry",
+                            action: { Task { await state.syncActiveAccount(includeEPG: false) } }
+                        )
+                    case .ready, .empty:
+                        EmptyStateView(
+                            systemImage: "film",
+                            title: state.movies.isEmpty ? "No Movies Found" : "No Matching Movies",
+                            message: state.movies.isEmpty
+                                ? "Refresh your Xtream account to load VOD movies."
+                                : "Try a different search or category."
+                        )
+                    }
                 } else {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 20) {
@@ -189,7 +202,8 @@ private struct MovieContinueWatchingCard: View {
                     url: movie.posterURL,
                     fallbackText: movie.name,
                     contentMode: .fill,
-                    cornerRadius: 10
+                    cornerRadius: 10,
+                    targetSize: CGSize(width: 210, height: 118)
                 )
                 .frame(width: 210, height: 118)
                 .clipped()
@@ -242,7 +256,8 @@ private struct MovieCard: View {
                     url: movie.posterURL,
                     fallbackText: movie.name,
                     contentMode: .fill,
-                    cornerRadius: 10
+                    cornerRadius: 10,
+                    targetSize: CGSize(width: 190, height: 285)
                 )
                 .aspectRatio(2 / 3, contentMode: .fit)
 
@@ -323,8 +338,14 @@ private struct MovieListRow: View {
         let isFavorite = state.isFavorite(movie.id)
 
         HStack(spacing: 10) {
-            CachedImageView(url: movie.posterURL, fallbackText: movie.name, contentMode: .fill, cornerRadius: 5)
-                .frame(width: 32, height: 46)
+            CachedImageView(
+                url: movie.posterURL,
+                fallbackText: movie.name,
+                contentMode: .fill,
+                cornerRadius: 5,
+                targetSize: CGSize(width: 32, height: 46)
+            )
+            .frame(width: 32, height: 46)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(movie.name)
@@ -431,7 +452,8 @@ struct MovieDetailSheet: View {
                     url: details?.backdropURL ?? movie.posterURL,
                     fallbackText: movie.name,
                     contentMode: .fill,
-                    cornerRadius: 0
+                    cornerRadius: 0,
+                    targetSize: CGSize(width: 680, height: 170)
                 )
                 .frame(height: 170)
                 .clipped()
@@ -447,7 +469,8 @@ struct MovieDetailSheet: View {
                         url: movie.posterURL,
                         fallbackText: movie.name,
                         contentMode: .fill,
-                        cornerRadius: 10
+                        cornerRadius: 10,
+                        targetSize: CGSize(width: 96, height: 144)
                     )
                     .frame(width: 96, height: 144)
                     .shadow(color: .black.opacity(0.55), radius: 12, y: 6)
@@ -478,31 +501,52 @@ struct MovieDetailSheet: View {
             .frame(height: 170)
 
             VStack(alignment: .leading, spacing: 10) {
-                if let genre = details?.genre {
-                    Text(genre)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                }
-
                 if isLoading {
-                    ProgressView().controlSize(.small)
-                } else if let plot = details?.plot {
-                    Text(plot)
-                        .font(.callout)
-                        .foregroundStyle(.primary.opacity(0.9))
-                        .lineLimit(5)
-                }
+                    VStack(alignment: .leading, spacing: 10) {
+                        RedactedTextPlaceholder(
+                            text: "Action · Drama · Thriller",
+                            font: .caption.weight(.medium)
+                        )
+                        RedactedTextPlaceholder(
+                            text: "The plot and metadata for this movie load in the background. This placeholder spans several lines so the sheet keeps its layout steady while details arrive.",
+                            font: .callout,
+                            lineLimit: 5
+                        )
+                        RedactedTextPlaceholder(
+                            text: "Director: Loading director…",
+                            font: .caption
+                        )
+                        RedactedTextPlaceholder(
+                            text: "Cast: Loading cast members for this title…",
+                            font: .caption,
+                            lineLimit: 2
+                        )
+                    }
+                } else {
+                    if let genre = details?.genre {
+                        Text(genre)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
 
-                if let director = details?.director {
-                    Text("Director: \(director)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                if let cast = details?.cast {
-                    Text("Cast: \(cast)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
+                    if let plot = details?.plot {
+                        Text(plot)
+                            .font(.callout)
+                            .foregroundStyle(.primary.opacity(0.9))
+                            .lineLimit(5)
+                    }
+
+                    if let director = details?.director {
+                        Text("Director: \(director)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if let cast = details?.cast {
+                        Text("Cast: \(cast)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
                 }
 
                 Spacer(minLength: 8)
@@ -581,18 +625,23 @@ struct MovieDetailSheet: View {
             .padding(24)
         }
         .frame(width: 680, height: 420)
-        .task {
+        .task(id: movie.id) {
             let shouldProbeSize = state.shouldProbeExpectedSize(for: movie.accountID)
-            async let detailsTask: VODMovieDetails? = try? state.fetchMovieDetails(for: movie)
-            let size: Int64?
-            if shouldProbeSize {
-                size = await state.downloadManager.probeExpectedSize(for: movie.asPlayableItem())
-            } else {
-                size = nil
+            let probeTask: Task<Int64?, Never>? = shouldProbeSize
+                ? Task { await state.downloadManager.probeExpectedSize(for: movie.asPlayableItem()) }
+                : nil
+            let loaded = try? await state.fetchMovieDetails(for: movie)
+            guard !Task.isCancelled else {
+                probeTask?.cancel()
+                return
             }
-            details = await detailsTask
-            expectedDownloadBytes = size
+            details = loaded
             isLoading = false
+            if let probeTask {
+                let size = await probeTask.value
+                guard !Task.isCancelled else { return }
+                expectedDownloadBytes = size
+            }
         }
     }
 

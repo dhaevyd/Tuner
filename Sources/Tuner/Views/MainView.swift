@@ -141,12 +141,6 @@ struct MainView: View {
                 SettingsView()
             }
         }
-        .overlay {
-            if state.isSyncing && state.liveChannels.isEmpty && state.movies.isEmpty && state.series.isEmpty {
-                CatalogLoadingView(status: state.syncStatusText)
-                    .transition(.opacity)
-            }
-        }
     }
 
     private var searchBinding: Binding<String> {

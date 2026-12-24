@@ -66,6 +66,13 @@ enum VODSortOrder: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum CatalogSectionLoadState: Equatable {
+    case ready
+    case loading
+    case failed(String)
+    case empty
+}
+
 @Observable
 @MainActor
 final class AppState {
@@ -189,7 +196,11 @@ final class AppState {
     // Sync state
     var isSyncing = false
     var isSyncingEPG = false
+    var isCatalogLoading = false
     var syncStatusText: String = ""
+    var syncStageStates: [CatalogStage: CatalogStageState] = Dictionary(
+        uniqueKeysWithValues: CatalogStage.allCases.map { ($0, .pending) }
+    )
 
     // Subsystems
     let playerEngine = PlayerEngine()
@@ -199,6 +210,11 @@ final class AppState {
     private let store = PersistenceStore()
     private let xtreamClient = XtreamClient()
     private var epgSyncTask: Task<Void, Never>?
+    @ObservationIgnored private var activeSyncTask: Task<Void, Never>?
+    @ObservationIgnored private var catalogLoadTask: Task<Void, Never>?
+    @ObservationIgnored private var syncGeneration = 0
+    @ObservationIgnored private var catalogLoadGeneration = 0
+    @ObservationIgnored private var epgSyncGeneration = 0
     @ObservationIgnored private var isStartingPlayback = false
     @ObservationIgnored private var pendingRecordingAction: (() -> Void)?
     @ObservationIgnored private var pendingChannelStepTask: Task<Void, Never>?
@@ -346,7 +362,7 @@ final class AppState {
 
         rebuildHistoryIndex()
         if let activeID = activeAccountID {
-            loadCachedCatalog(for: activeID)
+            startCatalogLoad(for: activeID, forceSync: false)
         }
     }
 
@@ -399,6 +415,37 @@ final class AppState {
     var activeAccount: XtreamAccount? {
         guard let activeAccountID else { return accounts.first }
         return accounts.first(where: { $0.id == activeAccountID })
+    }
+
+    /// UI state for a catalog section derived from its data and sync stage.
+    func catalogSectionState(for stage: CatalogStage) -> CatalogSectionLoadState {
+        let hasData: Bool
+        switch stage {
+        case .channels:
+            _ = liveChannelsRevision
+            hasData = !liveChannels.isEmpty
+        case .movies:
+            _ = moviesRevision
+            hasData = !movies.isEmpty
+        case .series:
+            _ = seriesRevision
+            hasData = !series.isEmpty
+        default:
+            hasData = false
+        }
+        if hasData { return .ready }
+        if isCatalogLoading { return .loading }
+
+        switch syncStageStates[stage] ?? .pending {
+        case .done:
+            return .empty
+        case .failed(let message):
+            return .failed(message)
+        case .loading:
+            return .loading
+        case .pending:
+            return activeAccountID == nil ? .empty : .loading
+        }
     }
 
     var sortedLiveCategories: [CategoryItem] {
@@ -964,6 +1011,7 @@ final class AppState {
         store.saveAccounts(accounts)
 
         if activeAccountID == account.id {
+            invalidateAccountWork()
             activeAccountID = accounts.first?.id
             clearActiveCatalog()
             clearDetailCaches()
@@ -971,14 +1019,16 @@ final class AppState {
             selectedSeries = nil
             moviesScrollAnchorID = nil
             seriesScrollAnchorID = nil
+            resetStageStates()
             if let nextID = activeAccountID {
-                loadCachedCatalog(for: nextID)
+                startCatalogLoad(for: nextID, forceSync: false)
             }
         }
     }
 
     func selectAccount(_ id: UUID, autoSync: Bool = false) {
         guard accounts.contains(where: { $0.id == id }) else { return }
+        invalidateAccountWork()
         activeAccountID = id
         selectedLiveCategoryID = nil
         selectedMovieCategoryID = nil
@@ -988,73 +1038,324 @@ final class AppState {
         moviesScrollAnchorID = nil
         seriesScrollAnchorID = nil
         clearDetailCaches()
+        clearActiveCatalog()
         epgDatabase = .empty
         shortEPGByChannelID = [:]
-        loadCachedCatalog(for: id)
-        if autoSync || liveChannels.isEmpty {
-            Task { await syncActiveAccount(includeEPG: true) }
-        }
+        resetStageStates()
+        startCatalogLoad(for: id, forceSync: autoSync)
     }
 
     // MARK: - Sync
 
-    func syncActiveAccount(includeEPG: Bool = true) async {
-        guard let account = activeAccount else { return }
-        guard let password = KeychainStore.loadPassword(accountID: account.id) else {
-            errorMessage = "Missing password in Keychain for \(account.name). Edit the account to re-enter it."
-            return
+    private func resetStageStates() {
+        var updated: [CatalogStage: CatalogStageState] = [:]
+        for stage in CatalogStage.allCases { updated[stage] = .pending }
+        if syncStageStates != updated {
+            syncStageStates = updated
         }
+    }
+
+    private func setStage(_ stage: CatalogStage, _ state: CatalogStageState) {
+        guard syncStageStates[stage] != state else { return }
+        var updated = syncStageStates
+        updated[stage] = state
+        syncStageStates = updated
+    }
+
+    /// True while a later sync/account switch still owns the UI.
+    private func isCurrentSync(generation: Int, accountID: UUID) -> Bool {
+        generation == syncGeneration && activeAccountID == accountID
+    }
+
+    /// Cancels and invalidates every task that belongs to the current account.
+    private func invalidateAccountWork() {
+        syncGeneration += 1
+        activeSyncTask?.cancel()
+        activeSyncTask = nil
+        catalogLoadGeneration += 1
+        catalogLoadTask?.cancel()
+        catalogLoadTask = nil
+        epgSyncGeneration += 1
+        epgSyncTask?.cancel()
+        epgSyncTask = nil
+        isSyncing = false
+        isSyncingEPG = false
+        isCatalogLoading = false
+        syncStatusText = ""
+    }
+
+    /// Starts a sync run and returns its task. Any previous run is cancelled and
+    /// invalidated so it cannot publish results.
+    @discardableResult
+    private func startSync(account: XtreamAccount, password: String, includeEPG: Bool) -> Task<Void, Never> {
+        syncGeneration += 1
+        let generation = syncGeneration
+        activeSyncTask?.cancel()
+
+        // A pending cache load must not publish stale data over this sync.
+        catalogLoadGeneration += 1
+        catalogLoadTask = nil
+        isCatalogLoading = false
 
         isSyncing = true
         syncStatusText = "Syncing \(account.name)…"
         errorMessage = nil
+        if includeEPG { setStage(.guide, .pending) }
+        setStage(.account, .loading)
+        setStage(.channels, .pending)
+        setStage(.movies, .pending)
+        setStage(.series, .pending)
 
-        do {
-            let snapshot = try await xtreamClient.fetchFullCatalog(
+        let task = Task<Void, Never> { @MainActor [weak self] in
+            guard let self else { return }
+            await self.performSync(
                 account: account,
                 password: password,
-                defaultFormat: settings.defaultStreamFormat,
-                defaultUserAgent: settings.defaultUserAgent
+                includeEPG: includeEPG,
+                generation: generation
             )
+        }
+        activeSyncTask = task
+        return task
+    }
 
-            liveCategories = snapshot.liveCategories
-            liveChannels = snapshot.liveChannels
-            movieCategories = snapshot.movieCategories
-            movies = snapshot.movies
-            seriesCategories = snapshot.seriesCategories
-            series = snapshot.series
-            clearDetailCaches()
+    func syncActiveAccount(includeEPG: Bool = true) async {
+        guard let account = activeAccount else { return }
+        guard let password = KeychainStore.loadPassword(accountID: account.id) else {
+            let message = "Missing password in Keychain for \(account.name). Edit the account to re-enter it."
+            errorMessage = message
+            setStage(.account, .failed(message))
+            setStage(.channels, .failed(message))
+            setStage(.movies, .failed(message))
+            setStage(.series, .failed(message))
+            if includeEPG { setStage(.guide, .failed("Account sync failed.")) }
+            return
+        }
+        let task = startSync(account: account, password: password, includeEPG: includeEPG)
+        await task.value
+    }
 
-            let cached = CachedCatalog(
-                liveCategories: snapshot.liveCategories,
-                liveChannels: snapshot.liveChannels,
-                movieCategories: snapshot.movieCategories,
-                movies: snapshot.movies,
-                seriesCategories: snapshot.seriesCategories,
-                series: snapshot.series,
-                savedAt: Date()
+    private enum CatalogStageOutcome: Sendable {
+        case live([CategoryItem], [LiveChannel])
+        case movies([CategoryItem], [VODMovie])
+        case series([CategoryItem], [VODSeries])
+        case failed(CatalogStage, String)
+    }
+
+    private struct SyncStageSummary {
+        var succeeded: [CatalogStage] = []
+        var failures: [(stage: CatalogStage, message: String)] = []
+    }
+
+    private struct CatalogFetchRequest: Sendable {
+        let accountID: UUID
+        let baseURL: URL
+        let alternateBaseURL: URL?
+        let username: String
+        let password: String
+        let format: XtreamStreamFormat
+        let userAgent: String?
+        let client: XtreamClient
+    }
+
+    private func performSync(
+        account: XtreamAccount,
+        password: String,
+        includeEPG: Bool,
+        generation: Int
+    ) async {
+        let accountID = account.id
+        guard let baseURL = account.baseURL else {
+            guard isCurrentSync(generation: generation, accountID: accountID) else { return }
+            finishSyncFailure(
+                message: XtreamError.invalidBaseURL.localizedDescription,
+                includeEPG: includeEPG
             )
-            store.saveCatalog(cached, for: account.id)
-
-            if let idx = accounts.firstIndex(where: { $0.id == account.id }) {
-                accounts[idx].accountInfo = snapshot.accountInfo
-                accounts[idx].lastSyncedAt = Date()
-                accounts[idx].liveCount = snapshot.liveChannels.count
-                accounts[idx].movieCount = snapshot.movies.count
-                accounts[idx].seriesCount = snapshot.series.count
-                store.saveAccounts(accounts)
-            }
-
-            bannerMessage = "Synced \(snapshot.liveChannels.count) channels, \(snapshot.movies.count) movies, \(snapshot.series.count) series."
-            if includeEPG {
-                startEPGSync(account: account, password: password)
-            }
-        } catch {
-            errorMessage = error.localizedDescription
+            return
         }
 
+        let userAgent = account.userAgent ?? settings.defaultUserAgent
+        let requestedFormat = account.effectiveFormat(defaultFormat: settings.defaultStreamFormat)
+        let client = xtreamClient
+
+        let info: XtreamAccountInfo
+        do {
+            info = try await client.authenticate(
+                baseURL: baseURL,
+                username: account.username,
+                password: password,
+                userAgent: userAgent
+            )
+        } catch {
+            guard !Task.isCancelled, isCurrentSync(generation: generation, accountID: accountID) else { return }
+            finishSyncFailure(message: error.localizedDescription, includeEPG: includeEPG)
+            return
+        }
+
+        guard !Task.isCancelled, isCurrentSync(generation: generation, accountID: accountID) else { return }
+        setStage(.account, .done(1))
+        setStage(.channels, .loading)
+        setStage(.movies, .loading)
+        setStage(.series, .loading)
+        clearDetailCaches()
+
+        let request = CatalogFetchRequest(
+            accountID: accountID,
+            baseURL: baseURL,
+            alternateBaseURL: info.alternateStreamBaseURL(comparing: baseURL),
+            username: account.username,
+            password: password,
+            format: info.preferredLiveFormat(requested: requestedFormat),
+            userAgent: userAgent,
+            client: client
+        )
+        let summary = await runCatalogStages(request, generation: generation)
+        guard !Task.isCancelled, isCurrentSync(generation: generation, accountID: accountID) else { return }
+
+        finishSync(account: account, info: info, summary: summary)
+        if includeEPG {
+            startEPGSync(account: account, password: password)
+        }
+    }
+
+    private func finishSyncFailure(message: String, includeEPG: Bool) {
+        setStage(.account, .failed(message))
+        setStage(.channels, .failed(message))
+        setStage(.movies, .failed(message))
+        setStage(.series, .failed(message))
+        if includeEPG { setStage(.guide, .failed("Account sync failed.")) }
+        errorMessage = message
         isSyncing = false
         syncStatusText = ""
+    }
+
+    private func runCatalogStages(
+        _ request: CatalogFetchRequest,
+        generation: Int
+    ) async -> SyncStageSummary {
+        var summary = SyncStageSummary()
+        await withTaskGroup(of: CatalogStageOutcome.self) { group in
+            group.addTask {
+                do {
+                    let result = try await request.client.fetchLiveCatalog(
+                        accountID: request.accountID,
+                        baseURL: request.baseURL,
+                        alternateBaseURL: request.alternateBaseURL,
+                        username: request.username,
+                        password: request.password,
+                        format: request.format,
+                        userAgent: request.userAgent
+                    )
+                    return .live(result.0, result.1)
+                } catch {
+                    return .failed(.channels, error.localizedDescription)
+                }
+            }
+            group.addTask {
+                do {
+                    let result = try await request.client.fetchVODCatalog(
+                        accountID: request.accountID,
+                        baseURL: request.baseURL,
+                        username: request.username,
+                        password: request.password,
+                        userAgent: request.userAgent
+                    )
+                    return .movies(result.0, result.1)
+                } catch {
+                    return .failed(.movies, error.localizedDescription)
+                }
+            }
+            group.addTask {
+                do {
+                    let result = try await request.client.fetchSeriesCatalog(
+                        accountID: request.accountID,
+                        baseURL: request.baseURL,
+                        username: request.username,
+                        password: request.password,
+                        userAgent: request.userAgent
+                    )
+                    return .series(result.0, result.1)
+                } catch {
+                    return .failed(.series, error.localizedDescription)
+                }
+            }
+            for await outcome in group {
+                guard !Task.isCancelled, isCurrentSync(generation: generation, accountID: request.accountID) else {
+                    group.cancelAll()
+                    break
+                }
+                applyCatalogOutcome(outcome, to: &summary)
+            }
+        }
+        return summary
+    }
+
+    private func applyCatalogOutcome(_ outcome: CatalogStageOutcome, to summary: inout SyncStageSummary) {
+        switch outcome {
+        case .live(let categories, let channelList):
+            liveCategories = categories.deduplicatedByID()
+            liveChannels = channelList.deduplicatedByID()
+            setStage(.channels, .done(channelList.count))
+            summary.succeeded.append(.channels)
+        case .movies(let categories, let movieList):
+            movieCategories = categories.deduplicatedByID()
+            movies = movieList.deduplicatedByID()
+            setStage(.movies, .done(movieList.count))
+            summary.succeeded.append(.movies)
+        case .series(let categories, let seriesList):
+            seriesCategories = categories.deduplicatedByID()
+            series = seriesList.deduplicatedByID()
+            setStage(.series, .done(seriesList.count))
+            summary.succeeded.append(.series)
+        case .failed(let stage, let message):
+            setStage(stage, .failed(message))
+            summary.failures.append((stage, message))
+        }
+    }
+
+    private func finishSync(account: XtreamAccount, info: XtreamAccountInfo, summary: SyncStageSummary) {
+        let accountID = account.id
+        if let idx = accounts.firstIndex(where: { $0.id == accountID }) {
+            accounts[idx].accountInfo = info
+            accounts[idx].lastSyncedAt = Date()
+            accounts[idx].liveCount = liveChannels.count
+            accounts[idx].movieCount = movies.count
+            accounts[idx].seriesCount = series.count
+            store.saveAccounts(accounts)
+        }
+
+        if !summary.succeeded.isEmpty {
+            // Whatever stage failed keeps its previously cached arrays intact.
+            let cached = CachedCatalog(
+                liveCategories: liveCategories,
+                liveChannels: liveChannels,
+                movieCategories: movieCategories,
+                movies: movies,
+                seriesCategories: seriesCategories,
+                series: series,
+                savedAt: Date()
+            )
+            store.saveCatalog(cached, for: accountID)
+        }
+
+        reportSyncOutcome(summary)
+        isSyncing = false
+        syncStatusText = ""
+    }
+
+    private func reportSyncOutcome(_ summary: SyncStageSummary) {
+        guard !summary.failures.isEmpty else {
+            bannerMessage = "Synced \(liveChannels.count) channels, \(movies.count) movies, \(series.count) series."
+            return
+        }
+        let failedNames = summary.failures.map { $0.stage.title }.joined(separator: ", ")
+        let firstMessage = summary.failures.first?.message ?? "Unknown error"
+        if summary.succeeded.isEmpty {
+            errorMessage = "\(failedNames) failed to sync: \(firstMessage)"
+        } else {
+            let loadedNames = summary.succeeded.map { $0.title }.joined(separator: ", ")
+            errorMessage = "Loaded \(loadedNames), but \(failedNames) failed: \(firstMessage)"
+        }
     }
 
     func startEPGSync(account: XtreamAccount? = nil, password: String? = nil) {
@@ -1065,23 +1366,36 @@ final class AppState {
         }
 
         epgSyncTask?.cancel()
+        epgSyncGeneration += 1
+        let generation = epgSyncGeneration
+        let accountID = acct.id
         isSyncingEPG = true
+        setStage(.guide, .loading)
         let ua = acct.userAgent ?? settings.defaultUserAgent
+        let client = xtreamClient
         epgSyncTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let db = try await self.xtreamClient.fetchXMLTV(
+                let db = try await client.fetchXMLTV(
                     baseURL: baseURL,
                     username: acct.username,
                     password: pwd,
                     userAgent: ua
                 )
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled,
+                      self.epgSyncGeneration == generation,
+                      self.activeAccountID == accountID else { return }
                 self.epgDatabase = db
+                self.setStage(.guide, .done(db.totalProgramCount))
                 self.bannerMessage = "EPG updated (\(db.totalProgramCount) programmes)."
             } catch {
+                guard !Task.isCancelled,
+                      self.epgSyncGeneration == generation,
+                      self.activeAccountID == accountID else { return }
                 // XMLTV is optional on some panels; short EPG still works per channel.
+                self.setStage(.guide, .failed(error.localizedDescription))
             }
+            guard self.epgSyncGeneration == generation else { return }
             self.isSyncingEPG = false
         }
     }
@@ -1843,17 +2157,52 @@ final class AppState {
         store.saveHistory(history)
     }
 
-    private func loadCachedCatalog(for accountID: UUID) {
-        guard let cached = store.loadCatalog(for: accountID) else {
-            clearActiveCatalog()
-            return
+    private func startCatalogLoad(for accountID: UUID, forceSync: Bool) {
+        catalogLoadGeneration += 1
+        let generation = catalogLoadGeneration
+        catalogLoadTask?.cancel()
+        isCatalogLoading = true
+        setStage(.account, accounts.contains(where: { $0.id == accountID }) ? .done(1) : .pending)
+        setStage(.channels, .loading)
+        setStage(.movies, .loading)
+        setStage(.series, .loading)
+        setStage(.guide, .pending)
+
+        let store = self.store
+        let task = Task { @MainActor [weak self] in
+            let cached = await store.loadCatalogAsync(for: accountID)
+            guard let self,
+                  !Task.isCancelled,
+                  self.catalogLoadGeneration == generation,
+                  self.activeAccountID == accountID else { return }
+
+            if let cached {
+                self.liveCategories = cached.liveCategories.deduplicatedByID()
+                self.liveChannels = cached.liveChannels.deduplicatedByID()
+                self.movieCategories = cached.movieCategories.deduplicatedByID()
+                self.movies = cached.movies.deduplicatedByID()
+                self.seriesCategories = cached.seriesCategories.deduplicatedByID()
+                self.series = cached.series.deduplicatedByID()
+                self.setStage(.channels, .done(self.liveChannels.count))
+                self.setStage(.movies, .done(self.movies.count))
+                self.setStage(.series, .done(self.series.count))
+            } else {
+                self.setStage(.channels, .pending)
+                self.setStage(.movies, .pending)
+                self.setStage(.series, .pending)
+            }
+            self.isCatalogLoading = false
+            self.catalogLoadTask = nil
+
+            let needsSync = forceSync || CatalogFreshness.needsAutomaticSync(savedAt: cached?.savedAt)
+            guard needsSync, let account = self.accounts.first(where: { $0.id == accountID }) else { return }
+            if let password = KeychainStore.loadPassword(accountID: accountID) {
+                _ = self.startSync(account: account, password: password, includeEPG: true)
+            } else {
+                Task { await self.syncActiveAccount(includeEPG: true) }
+            }
         }
-        liveCategories = cached.liveCategories.deduplicatedByID()
-        liveChannels = cached.liveChannels.deduplicatedByID()
-        movieCategories = cached.movieCategories.deduplicatedByID()
-        movies = cached.movies.deduplicatedByID()
-        seriesCategories = cached.seriesCategories.deduplicatedByID()
-        series = cached.series.deduplicatedByID()
+        catalogLoadTask = task
     }
 
     private func clearActiveCatalog() {

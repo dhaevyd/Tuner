@@ -383,6 +383,18 @@ final class PersistenceStore {
         read(CachedCatalog.self, from: catalogURL(for: accountID))
     }
 
+    /// Reads and decodes the catalog off the main thread so launch and account
+    /// switches never block the first frame on a multi-megabyte JSON cache.
+    func loadCatalogAsync(for accountID: UUID) async -> CachedCatalog? {
+        let url = catalogURL(for: accountID)
+        return await Task.detached(priority: .userInitiated) {
+            guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            return try? decoder.decode(CachedCatalog.self, from: data)
+        }.value
+    }
+
     func saveCatalog(_ catalog: CachedCatalog, for accountID: UUID) {
         enqueueWrite(catalog, to: catalogURL(for: accountID))
     }

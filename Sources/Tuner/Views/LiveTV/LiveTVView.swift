@@ -49,15 +49,31 @@ struct LiveTVView: View {
             Divider()
 
             if channels.isEmpty {
-                EmptyStateView(
-                    systemImage: "tv.slash",
-                    title: state.liveChannels.isEmpty ? "No Channels Loaded" : "No Matching Channels",
-                    message: state.liveChannels.isEmpty
-                        ? "Refresh your Xtream Codes account to fetch live channels."
-                        : "Try clearing your search or category filter.",
-                    actionTitle: state.liveChannels.isEmpty ? "Sync Now" : nil,
-                    action: state.liveChannels.isEmpty ? { Task { await state.syncActiveAccount() } } : nil
-                )
+                switch state.catalogSectionState(for: .channels) {
+                case .loading:
+                    CatalogLoadingView(
+                        status: state.syncStatusText,
+                        stages: state.syncStageStates
+                    )
+                case .failed(let message):
+                    EmptyStateView(
+                        systemImage: "exclamationmark.triangle",
+                        title: "Couldn't Load Channels",
+                        message: message,
+                        actionTitle: "Retry",
+                        action: { Task { await state.syncActiveAccount(includeEPG: false) } }
+                    )
+                case .ready, .empty:
+                    EmptyStateView(
+                        systemImage: "tv.slash",
+                        title: state.liveChannels.isEmpty ? "No Channels Loaded" : "No Matching Channels",
+                        message: state.liveChannels.isEmpty
+                            ? "Refresh your Xtream Codes account to fetch live channels."
+                            : "Try clearing your search or category filter.",
+                        actionTitle: state.liveChannels.isEmpty ? "Sync Now" : nil,
+                        action: state.liveChannels.isEmpty ? { Task { await state.syncActiveAccount() } } : nil
+                    )
+                }
             } else {
                 ScrollViewReader { proxy in
                     List {
@@ -113,8 +129,13 @@ struct LiveTVView: View {
     private func scheduleDrawer(for channel: LiveChannel) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                CachedImageView(url: channel.logoURL, fallbackText: channel.initials, cornerRadius: 6)
-                    .frame(width: 28, height: 28)
+                CachedImageView(
+                    url: channel.logoURL,
+                    fallbackText: channel.initials,
+                    cornerRadius: 6,
+                    targetSize: CGSize(width: 28, height: 28)
+                )
+                .frame(width: 28, height: 28)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(channel.name)
                         .font(.subheadline.weight(.semibold))
@@ -257,8 +278,13 @@ private struct LiveChannelRow: View {
                     .frame(width: 28, alignment: .trailing)
             }
 
-            CachedImageView(url: channel.logoURL, fallbackText: channel.initials, cornerRadius: 6)
-                .frame(width: 38, height: 38)
+            CachedImageView(
+                url: channel.logoURL,
+                fallbackText: channel.initials,
+                cornerRadius: 6,
+                targetSize: CGSize(width: 38, height: 38)
+            )
+            .frame(width: 38, height: 38)
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 5) {

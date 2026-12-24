@@ -99,6 +99,7 @@ struct PlayerStageView: View {
     @State private var showStats = false
     @State private var showRecordPopover = false
     @State private var isScrubbing = false
+    @State private var hasPlaybackStarted = false
 
     private var engine: PlayerEngine { state.playerEngine }
     private var isSurfaceOwner: Bool {
@@ -238,6 +239,13 @@ struct PlayerStageView: View {
                 }
 
                 if isSurfaceOwner {
+                    PlayerLoadingOverlay(
+                        item: item,
+                        isLoading: isPlaybackLoading,
+                        isCompact: isCompact,
+                        status: engine.status,
+                        statusMessage: engine.statusMessage
+                    )
                     statusOverlay(for: item)
 
                     if shouldDisplayHUD {
@@ -301,6 +309,7 @@ struct PlayerStageView: View {
             }
         }
         .onAppear {
+            hasPlaybackStarted = isStartedStatus(engine.status)
             revealControls()
         }
         .onDisappear {
@@ -309,7 +318,13 @@ struct PlayerStageView: View {
             tapFeedbackTask?.cancel()
         }
         .animation(.easeInOut(duration: 0.16), value: engine.osdMessage)
+        .onChange(of: engine.currentItem?.id) { _, _ in
+            hasPlaybackStarted = isStartedStatus(engine.status)
+        }
         .onChange(of: engine.status) { _, newStatus in
+            if isStartedStatus(newStatus) {
+                hasPlaybackStarted = true
+            }
             if newStatus == .playing {
                 scheduleHide()
             } else {
@@ -334,27 +349,24 @@ struct PlayerStageView: View {
         return false
     }
 
+    private var isPlaybackLoading: Bool {
+        engine.status == .loading || engine.status == .buffering
+    }
+
+    private func isStartedStatus(_ status: PlaybackStatus) -> Bool {
+        switch status {
+        case .playing, .paused, .ended:
+            return true
+        case .idle, .loading, .buffering, .failed:
+            return false
+        }
+    }
+
     @ViewBuilder
     private func statusOverlay(for item: PlayableItem) -> some View {
         switch engine.status {
         case .loading, .buffering:
-            VStack(spacing: 10) {
-                ProgressView()
-                    .controlSize(.large)
-                    .tint(.white)
-                Text(engine.status == .loading ? "Tuning \(item.title)…" : "Buffering…")
-                    .font(.caption)
-                    .foregroundStyle(.white.opacity(0.85))
-                if let statusMessage = engine.statusMessage, !statusMessage.isEmpty {
-                    Text(statusMessage)
-                        .font(.caption2)
-                        .foregroundStyle(.white.opacity(0.75))
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: 360)
-                }
-            }
-            .padding(18)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+            EmptyView()
 
         case .ended:
             PlaybackEndedOverlay(item: item)
@@ -609,8 +621,9 @@ struct PlayerStageView: View {
 
             Spacer()
 
-            // Bottom transport bar
-            VStack(spacing: 8) {
+            if hasPlaybackStarted {
+                // Bottom transport bar
+                VStack(spacing: 8) {
                 PlaybackScrubberRow(engine: engine, isScrubbing: $isScrubbing)
 
                 HStack(spacing: 12) {
@@ -833,6 +846,7 @@ struct PlayerStageView: View {
                     endPoint: .bottom
                 )
             )
+            }
         }
     }
 
@@ -1028,6 +1042,128 @@ struct PlayerStageView: View {
             return String(format: "%d:%02d:%02d", h, m, s)
         }
         return String(format: "%d:%02d", m, s)
+    }
+}
+
+private struct PlayerLoadingOverlay: View {
+    let item: PlayableItem
+    let isLoading: Bool
+    let isCompact: Bool
+    let status: PlaybackStatus
+    let statusMessage: String?
+
+    @State private var isVisible = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private struct TaskKey: Equatable {
+        let itemID: String
+        let isLoading: Bool
+    }
+
+    private var taskKey: TaskKey {
+        TaskKey(itemID: item.id, isLoading: isLoading)
+    }
+
+    private var statusLine: String {
+        if let statusMessage, !statusMessage.isEmpty {
+            return statusMessage
+        }
+        return status == .loading ? "Tuning \(item.title)…" : "Buffering…"
+    }
+
+    var body: some View {
+        content
+            .opacity(isVisible ? 1 : 0)
+            .allowsHitTesting(false)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: isVisible)
+            .task(id: taskKey) {
+                if !isLoading {
+                    isVisible = false
+                    return
+                }
+                isVisible = false
+                do {
+                    try await Task.sleep(nanoseconds: 300_000_000)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                isVisible = true
+            }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if isCompact {
+            VStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(.white)
+                Text(statusLine)
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.9))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 10))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ZStack {
+                artworkBackdrop
+                Color.black.opacity(0.32)
+
+                VStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.large)
+                        .tint(.white)
+                    Text(item.title)
+                        .font(.headline)
+                        .foregroundStyle(.white)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 420)
+                    Text(statusLine)
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.8))
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+                        .frame(maxWidth: 420)
+                }
+                .padding(18)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    @ViewBuilder
+    private var artworkBackdrop: some View {
+        if item.isLive || item.kind == .catchup {
+            CachedImageView(
+                url: item.artworkURL,
+                fallbackText: String(item.title.prefix(2)).uppercased(),
+                contentMode: .fit,
+                cornerRadius: 12,
+                targetSize: CGSize(width: 200, height: 120)
+            )
+            .frame(width: 180, height: 110)
+            .opacity(0.45)
+            .blur(radius: 5)
+        } else if let artworkURL = item.artworkURL {
+            GeometryReader { geometry in
+                CachedImageView(
+                    url: artworkURL,
+                    fallbackText: item.title,
+                    contentMode: .fill,
+                    cornerRadius: 0,
+                    targetSize: geometry.size
+                )
+                .frame(width: geometry.size.width, height: geometry.size.height)
+                .clipped()
+                .blur(radius: 28)
+                .opacity(0.38)
+            }
+        }
     }
 }
 

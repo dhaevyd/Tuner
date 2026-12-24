@@ -51,13 +51,26 @@ struct SeriesView: View {
                 Divider()
 
                 if state.filteredSeries.isEmpty {
-                    EmptyStateView(
-                        systemImage: "rectangle.stack.badge.play",
-                        title: state.series.isEmpty ? "No Series Found" : "No Matching Series",
-                        message: state.series.isEmpty
-                            ? "Refresh your Xtream account to load series."
-                            : "Try a different search or category."
-                    )
+                    switch state.catalogSectionState(for: .series) {
+                    case .loading:
+                        CatalogSkeletonGrid(columns: columns)
+                    case .failed(let message):
+                        EmptyStateView(
+                            systemImage: "exclamationmark.triangle",
+                            title: "Couldn't Load Series",
+                            message: message,
+                            actionTitle: "Retry",
+                            action: { Task { await state.syncActiveAccount(includeEPG: false) } }
+                        )
+                    case .ready, .empty:
+                        EmptyStateView(
+                            systemImage: "rectangle.stack.badge.play",
+                            title: state.series.isEmpty ? "No Series Found" : "No Matching Series",
+                            message: state.series.isEmpty
+                                ? "Refresh your Xtream account to load series."
+                                : "Try a different search or category."
+                        )
+                    }
                 } else {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 20) {
@@ -200,7 +213,8 @@ private struct SeriesContinueWatchingCard: View {
                 url: entryItem.artworkURL ?? series?.coverURL,
                 fallbackText: entryItem.title,
                 contentMode: .fill,
-                cornerRadius: 10
+                cornerRadius: 10,
+                targetSize: CGSize(width: 220, height: 122)
             )
             .frame(width: 220, height: 122)
             .clipped()
@@ -251,7 +265,8 @@ private struct SeriesCard: View {
                     url: show.coverURL,
                     fallbackText: show.name,
                     contentMode: .fill,
-                    cornerRadius: 10
+                    cornerRadius: 10,
+                    targetSize: CGSize(width: 190, height: 285)
                 )
                 .aspectRatio(2 / 3, contentMode: .fit)
 
@@ -293,8 +308,14 @@ private struct SeriesListRow: View {
         let isFavorite = state.isFavorite(show.id)
 
         HStack(spacing: 10) {
-            CachedImageView(url: show.coverURL, fallbackText: show.name, contentMode: .fill, cornerRadius: 5)
-                .frame(width: 32, height: 46)
+            CachedImageView(
+                url: show.coverURL,
+                fallbackText: show.name,
+                contentMode: .fill,
+                cornerRadius: 5,
+                targetSize: CGSize(width: 32, height: 46)
+            )
+            .frame(width: 32, height: 46)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(show.name)
@@ -385,8 +406,14 @@ private struct SeriesEpisodesDrawer: View {
 
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
-                CachedImageView(url: series.coverURL, fallbackText: series.name, contentMode: .fill, cornerRadius: 6)
-                    .frame(width: 24, height: 34)
+                CachedImageView(
+                    url: series.coverURL,
+                    fallbackText: series.name,
+                    contentMode: .fill,
+                    cornerRadius: 6,
+                    targetSize: CGSize(width: 24, height: 34)
+                )
+                .frame(width: 24, height: 34)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(series.name)
                         .font(.subheadline.weight(.semibold))
@@ -614,6 +641,7 @@ struct SeriesDetailSheet: View {
     @State private var selectedSeason: Int = 1
     @State private var isLoading = true
     @State private var loadError: String?
+    @State private var retryToken = 0
 
     private func closeSheet() {
         if let onDismiss {
@@ -630,7 +658,8 @@ struct SeriesDetailSheet: View {
                     url: series.coverURL,
                     fallbackText: series.name,
                     contentMode: .fill,
-                    cornerRadius: 10
+                    cornerRadius: 10,
+                    targetSize: CGSize(width: 112, height: 168)
                 )
                 .frame(width: 112, height: 168)
 
@@ -690,16 +719,43 @@ struct SeriesDetailSheet: View {
             Divider()
 
             if isLoading {
-                HStack {
-                    Spacer()
-                    ProgressView("Loading episodes…")
-                    Spacer()
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 8) {
+                        ForEach(0..<3, id: \.self) { _ in
+                            Text("Season 1")
+                                .font(.caption.weight(.medium))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 4)
+                        }
+                    }
+                    .redacted(reason: .placeholder)
+
+                    List {
+                        ForEach(0..<6, id: \.self) { _ in
+                            PlaceholderEpisodeDetailRow()
+                        }
+                    }
+                    .listStyle(.plain)
                 }
-                .padding(.vertical, 40)
+                .accessibilityHidden(true)
             } else if let loadError {
-                Text(loadError)
-                    .font(.callout)
-                    .foregroundStyle(.red)
+                VStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 24))
+                        .foregroundStyle(.yellow)
+                    Text("Couldn't Load Episodes")
+                        .font(.headline)
+                    Text(loadError)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 420)
+                    Button("Retry") {
+                        retryToken += 1
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let details, !details.sortedSeasonNumbers.isEmpty {
                 Picker("Season", selection: $selectedSeason) {
                     ForEach(details.sortedSeasonNumbers, id: \.self) { season in
@@ -725,18 +781,70 @@ struct SeriesDetailSheet: View {
         }
         .padding(22)
         .frame(width: 720, height: 540)
-        .task {
-            do {
-                let loaded = try await state.fetchSeriesDetails(for: series)
-                details = loaded
-                if let first = loaded.sortedSeasonNumbers.first {
-                    selectedSeason = first
-                }
-            } catch {
-                loadError = error.localizedDescription
-            }
-            isLoading = false
+        .task(id: "\(series.id)-\(retryToken)") {
+            await loadDetails()
         }
+    }
+
+    private func loadDetails() async {
+        isLoading = true
+        loadError = nil
+        do {
+            let loaded = try await state.fetchSeriesDetails(for: series)
+            guard !Task.isCancelled else { return }
+            details = loaded
+            if let first = loaded.sortedSeasonNumbers.first {
+                selectedSeason = first
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            guard !Task.isCancelled else { return }
+            loadError = error.localizedDescription
+        }
+        guard !Task.isCancelled else { return }
+        isLoading = false
+    }
+}
+
+private struct PlaceholderEpisodeDetailRow: View {
+    var body: some View {
+        HStack(spacing: 12) {
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(Color.white.opacity(0.06))
+                .frame(width: 96, height: 56)
+
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    Text("S1 E1")
+                        .font(.caption.monospaced().weight(.bold))
+                        .foregroundStyle(Color.accentColor)
+                    Text("Episode title placeholder")
+                        .font(.callout.weight(.medium))
+                        .lineLimit(1)
+                }
+                Text("A short placeholder description for this episode so the loaded row keeps the same height and layout.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            .redacted(reason: .placeholder)
+
+            Spacer()
+
+            Text("00:00")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .redacted(reason: .placeholder)
+
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(Color.white.opacity(0.06))
+                .frame(width: 28, height: 24)
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(Color.white.opacity(0.06))
+                .frame(width: 62, height: 28)
+        }
+        .padding(.vertical, 4)
     }
 }
 
@@ -757,7 +865,8 @@ private struct EpisodeDetailRow: View {
                 url: episode.thumbnailURL ?? series.coverURL,
                 fallbackText: episode.codeLabel,
                 contentMode: .fill,
-                cornerRadius: 6
+                cornerRadius: 6,
+                targetSize: CGSize(width: 96, height: 56)
             )
             .frame(width: 96, height: 56)
 
