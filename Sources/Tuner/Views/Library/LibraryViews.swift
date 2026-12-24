@@ -449,15 +449,11 @@ struct FavoritesView: View {
                                     }
                                     .contentShape(Rectangle())
                                     .onTapGesture {
-                                        state.selectedSeriesCategoryID = nil
-                                        state.searchQuery = ""
-                                        state.selectedSection = .series
+                                        state.browseSeries(show)
                                     }
                                     .contextMenu {
                                         Button {
-                                            state.selectedSeriesCategoryID = nil
-                                            state.searchQuery = ""
-                                            state.selectedSection = .series
+                                            state.browseSeries(show)
                                         } label: {
                                             Label("Browse Series", systemImage: "rectangle.stack.badge.play")
                                         }
@@ -686,7 +682,7 @@ struct RecentsView: View {
                 Text("Recently Watched")
                     .font(.title3.weight(.semibold))
                 Spacer()
-                if !state.history.isEmpty {
+                if state.historyCount > 0 {
                     Button("Clear History", role: .destructive) {
                         state.clearHistory()
                     }
@@ -697,14 +693,14 @@ struct RecentsView: View {
 
             Divider()
 
-            if state.history.isEmpty {
+            if state.historyCount == 0 {
                 EmptyStateView(
                     systemImage: "clock",
                     title: "Nothing Watched Yet",
                     message: "Channels, movies, and episodes you play will appear here with resume progress."
                 )
             } else {
-                List(state.history) { entry in
+                List(state.recentHistory) { entry in
                     HStack(spacing: 12) {
                         CachedImageView(
                             url: entry.item.artworkURL,

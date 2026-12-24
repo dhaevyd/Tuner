@@ -79,6 +79,9 @@ final class AppState {
     var selectedLiveCategoryID: String? = nil
     var selectedMovieCategoryID: String? = nil
     var selectedSeriesCategoryID: String? = nil
+    var selectedMovie: VODMovie?
+    var selectedSeries: VODSeries?
+    var showFavoritesOnly = false
     /// Single source of truth for where the loaded item is drawn.
     private(set) var playerPresentation: PlayerPresentation = .none
     /// Series context used for playback (next/previous episode, auto-play, drawer).
@@ -88,8 +91,26 @@ final class AppState {
     var lastActiveEpisodeID: String?
     var dismissedUpNextEpisodeID: String?
     var isRecordingStopConfirmationPresented = false
-    var searchQuery: String = ""
-    var vodSortOrder: VODSortOrder = .recentlyAdded
+
+    // Search text is kept per area so typing in one section never filters another.
+    var liveSearchQuery: String = "" {
+        didSet { scheduleSearchDebounce(for: .live) }
+    }
+    var moviesSearchQuery: String = "" {
+        didSet { scheduleSearchDebounce(for: .movies) }
+    }
+    var seriesSearchQuery: String = "" {
+        didSet { scheduleSearchDebounce(for: .series) }
+    }
+    var otherSearchQuery: String = ""
+    private(set) var liveFilterQuery: String = ""
+    private(set) var moviesFilterQuery: String = ""
+    private(set) var seriesFilterQuery: String = ""
+    var moviesSortOrder: VODSortOrder = .recentlyAdded
+    var seriesSortOrder: VODSortOrder = .recentlyAdded
+    @ObservationIgnored var moviesScrollAnchorID: String?
+    @ObservationIgnored var seriesScrollAnchorID: String?
+
     var isAddAccountSheetPresented = false
     var isNewPlaylistSheetPresented = false
     var pendingPlaylistItem: PlayableItem?
@@ -102,19 +123,68 @@ final class AppState {
     // Data
     var accounts: [XtreamAccount] = []
     var activeAccountID: UUID?
-    var liveCategories: [CategoryItem] = []
-    var liveChannels: [LiveChannel] = []
-    var movieCategories: [CategoryItem] = []
-    var movies: [VODMovie] = []
-    var seriesCategories: [CategoryItem] = []
-    var series: [VODSeries] = []
+    var liveCategories: [CategoryItem] = [] {
+        didSet {
+            liveCategoriesRevision += 1
+            rebuildLiveCategoryIndex()
+        }
+    }
+    var liveChannels: [LiveChannel] = [] {
+        didSet {
+            liveChannelsRevision += 1
+            rebuildLiveChannelIndex()
+        }
+    }
+    var movieCategories: [CategoryItem] = [] {
+        didSet {
+            movieCategoriesRevision += 1
+            rebuildMovieCategoryIndex()
+        }
+    }
+    var movies: [VODMovie] = [] {
+        didSet {
+            moviesRevision += 1
+            rebuildMovieIndex()
+        }
+    }
+    var seriesCategories: [CategoryItem] = [] {
+        didSet {
+            seriesCategoriesRevision += 1
+            rebuildSeriesCategoryIndex()
+        }
+    }
+    var series: [VODSeries] = [] {
+        didSet {
+            seriesRevision += 1
+            rebuildSeriesIndex()
+        }
+    }
     var epgDatabase: EPGDatabase = .empty
     var shortEPGByChannelID: [String: [EPGProgram]] = [:]
-    var favoriteIDs: Set<String> = []
+    var favoriteIDs: Set<String> = [] {
+        didSet { favoriteRevision += 1 }
+    }
     var playlists: [UserPlaylist] = []
-    var history: [WatchHistoryEntry] = []
+    var history: [WatchHistoryEntry] = [] {
+        didSet {
+            historyRevision += 1
+            rebuildHistoryIndex()
+        }
+    }
     var selectedLiveChannelID: String?
     var settings: AppSettings
+
+    // Derived-list invalidation tokens. These are observed so views reading a
+    // cached derived list are invalidated when one of its inputs changes, while
+    // the cache storage itself stays @ObservationIgnored.
+    private(set) var liveCategoriesRevision = 0
+    private(set) var liveChannelsRevision = 0
+    private(set) var movieCategoriesRevision = 0
+    private(set) var moviesRevision = 0
+    private(set) var seriesCategoriesRevision = 0
+    private(set) var seriesRevision = 0
+    private(set) var favoriteRevision = 0
+    private(set) var historyRevision = 0
 
     // Sync state
     var isSyncing = false
@@ -135,6 +205,44 @@ final class AppState {
     @ObservationIgnored private var settingsSaveTask: Task<Void, Never>?
     @ObservationIgnored private var windowUpdateObserver: NSObjectProtocol?
     @ObservationIgnored private var textEditingObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private var liveSearchDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private var moviesSearchDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private var seriesSearchDebounceTask: Task<Void, Never>?
+
+    // Indexes rebuilt when catalogs or history change.
+    @ObservationIgnored private var liveCategoriesByID: [String: CategoryItem] = [:]
+    @ObservationIgnored private var movieCategoriesByID: [String: CategoryItem] = [:]
+    @ObservationIgnored private var seriesCategoriesByID: [String: CategoryItem] = [:]
+    @ObservationIgnored private var liveChannelsByID: [String: LiveChannel] = [:]
+    @ObservationIgnored private var liveChannelCountsByCategoryID: [String: Int] = [:]
+    @ObservationIgnored private var liveChannelSearchKeys: [String: String] = [:]
+    @ObservationIgnored private var moviesByID: [String: VODMovie] = [:]
+    @ObservationIgnored private var movieCountsByCategoryID: [String: Int] = [:]
+    @ObservationIgnored private var movieSearchKeys: [String: String] = [:]
+    @ObservationIgnored private var seriesByID: [String: VODSeries] = [:]
+    @ObservationIgnored private var seriesCountsByCategoryID: [String: Int] = [:]
+    @ObservationIgnored private var seriesSearchKeys: [String: String] = [:]
+    @ObservationIgnored private var historyBoxes: [String: HistoryEntryBox] = [:]
+    @ObservationIgnored private var historyIndexedItemIDs: Set<String> = []
+    @ObservationIgnored private var seriesResumeBoxes: [String: HistoryEntryBox] = [:]
+    @ObservationIgnored private var resumableSeriesIDs: Set<String> = []
+
+    // Derived-list caches (never observed; invalidated by the keys above).
+    @ObservationIgnored private var sortedLiveCategoriesCache: (key: CategoryListKey, value: [CategoryItem])?
+    @ObservationIgnored private var sortedMovieCategoriesCache: (key: CategoryListKey, value: [CategoryItem])?
+    @ObservationIgnored private var sortedSeriesCategoriesCache: (key: CategoryListKey, value: [CategoryItem])?
+    @ObservationIgnored private var filteredLiveChannelsCache: (key: LiveFilterKey, value: [LiveChannel])?
+    @ObservationIgnored private var displayedLiveChannelsCache: (key: LiveDisplayedKey, value: [LiveChannel])?
+    @ObservationIgnored private var favoriteLiveChannelsCache: (key: FavoriteListKey, value: [LiveChannel])?
+    @ObservationIgnored private var favoriteMoviesCache: (key: FavoriteListKey, value: [VODMovie])?
+    @ObservationIgnored private var favoriteSeriesCache: (key: FavoriteListKey, value: [VODSeries])?
+    @ObservationIgnored private var filteredMoviesCache: (key: VODFilterKey, value: [VODMovie])?
+    @ObservationIgnored private var filteredSeriesCache: (key: VODFilterKey, value: [VODSeries])?
+    @ObservationIgnored private var continueWatchingMoviesCache: (key: ContinueMoviesKey, value: [(movie: VODMovie, entry: WatchHistoryEntry)])?
+    @ObservationIgnored private var continueWatchingEpisodesCache: (key: ContinueEpisodesKey, value: [(series: VODSeries?, entry: WatchHistoryEntry)])?
+
+    private let movieDetailCache = DetailFetchCache<VODMovieDetails>()
+    private let seriesDetailCache = DetailFetchCache<VODSeriesDetails>()
 
     init() {
         self.settings = store.loadSettings()
@@ -236,6 +344,7 @@ final class AppState {
             textEditingObservers.append(observer)
         }
 
+        rebuildHistoryIndex()
         if let activeID = activeAccountID {
             loadCachedCatalog(for: activeID)
         }
@@ -293,77 +402,170 @@ final class AppState {
     }
 
     var sortedLiveCategories: [CategoryItem] {
-        prioritizingPreferredLanguage(liveCategories) { lang, cat in
+        let language = settings.preferredLanguage
+        let key = CategoryListKey(revision: liveCategoriesRevision, language: language)
+        if let cache = sortedLiveCategoriesCache, cache.key == key { return cache.value }
+        let result = prioritizingPreferredLanguage(liveCategories, language: language) { lang, cat in
             lang.matches(text: cat.name)
         }
+        sortedLiveCategoriesCache = (key, result)
+        return result
     }
 
     var sortedMovieCategories: [CategoryItem] {
-        prioritizingPreferredLanguage(movieCategories) { lang, cat in
+        let language = settings.preferredLanguage
+        let key = CategoryListKey(revision: movieCategoriesRevision, language: language)
+        if let cache = sortedMovieCategoriesCache, cache.key == key { return cache.value }
+        let result = prioritizingPreferredLanguage(movieCategories, language: language) { lang, cat in
             lang.matches(text: cat.name)
         }
+        sortedMovieCategoriesCache = (key, result)
+        return result
     }
 
     var sortedSeriesCategories: [CategoryItem] {
-        prioritizingPreferredLanguage(seriesCategories) { lang, cat in
+        let language = settings.preferredLanguage
+        let key = CategoryListKey(revision: seriesCategoriesRevision, language: language)
+        if let cache = sortedSeriesCategoriesCache, cache.key == key { return cache.value }
+        let result = prioritizingPreferredLanguage(seriesCategories, language: language) { lang, cat in
             lang.matches(text: cat.name)
         }
+        sortedSeriesCategoriesCache = (key, result)
+        return result
     }
 
     var filteredLiveChannels: [LiveChannel] {
-        var list = liveChannels
-        if let catID = selectedLiveCategoryID {
-            list = list.filter { $0.categoryID == catID }
+        let language = settings.preferredLanguage
+        let query = liveFilterQuery
+        let categoryID = selectedLiveCategoryID
+        let key = LiveFilterKey(revision: liveChannelsRevision, categoryID: categoryID, query: query, language: language)
+        if let cache = filteredLiveChannelsCache, cache.key == key { return cache.value }
+        let result = computeFilteredLiveChannels(categoryID: categoryID, query: query, language: language)
+        filteredLiveChannelsCache = (key, result)
+        return result
+    }
+
+    /// The channel list the user actually sees (Live TV search/category/favorites filter).
+    var displayedLiveChannels: [LiveChannel] {
+        let language = settings.preferredLanguage
+        let query = liveFilterQuery
+        let liveKey = LiveFilterKey(
+            revision: liveChannelsRevision,
+            categoryID: selectedLiveCategoryID,
+            query: query,
+            language: language
+        )
+        let key = LiveDisplayedKey(
+            live: liveKey,
+            favoritesOnly: showFavoritesOnly,
+            favoriteRevision: favoriteRevision
+        )
+        if let cache = displayedLiveChannelsCache, cache.key == key { return cache.value }
+        var result = filteredLiveChannels
+        if showFavoritesOnly {
+            let favs = favoriteIDs
+            result = result.filter { favs.contains($0.id) }
         }
-        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        displayedLiveChannelsCache = (key, result)
+        return result
+    }
+
+    private func computeFilteredLiveChannels(
+        categoryID: String?,
+        query: String,
+        language: PreferredLanguage
+    ) -> [LiveChannel] {
+        var list = liveChannels
+        if let categoryID {
+            list = list.filter { $0.categoryID == categoryID }
+        }
         if !query.isEmpty {
-            list = list.filter { ch in
-                if ch.name.lowercased().contains(query) { return true }
-                if ch.categoryName.lowercased().contains(query) { return true }
-                if let nowTitle = nowNext(for: ch).now?.title.lowercased(), nowTitle.contains(query) {
+            let keys = liveChannelSearchKeys
+            list = list.filter { channel in
+                if (keys[channel.id] ?? "").contains(query) { return true }
+                if let nowTitle = nowNext(for: channel).now?.title.lowercased(), nowTitle.contains(query) {
                     return true
                 }
                 return false
             }
         }
-        return prioritizingPreferredLanguage(list) { lang, ch in
+        return prioritizingPreferredLanguage(list, language: language) { lang, ch in
             lang.matches(name: ch.name, categoryName: ch.categoryName)
         }
     }
 
     var favoriteLiveChannels: [LiveChannel] {
-        let favs = liveChannels.filter { favoriteIDs.contains($0.id) }
-        return prioritizingPreferredLanguage(favs) { lang, ch in
+        let language = settings.preferredLanguage
+        let key = FavoriteListKey(revision: liveChannelsRevision, favoriteRevision: favoriteRevision, language: language)
+        if let cache = favoriteLiveChannelsCache, cache.key == key { return cache.value }
+        let favs = favoriteIDs
+        let filtered = liveChannels.filter { favs.contains($0.id) }
+        let result = prioritizingPreferredLanguage(filtered, language: language) { lang, ch in
             lang.matches(name: ch.name, categoryName: ch.categoryName)
         }
+        favoriteLiveChannelsCache = (key, result)
+        return result
     }
 
     var favoriteMovies: [VODMovie] {
-        let favs = movies.filter { favoriteIDs.contains($0.id) }
-        return prioritizingPreferredLanguage(favs) { lang, movie in
+        let language = settings.preferredLanguage
+        let key = FavoriteListKey(revision: moviesRevision, favoriteRevision: favoriteRevision, language: language)
+        if let cache = favoriteMoviesCache, cache.key == key { return cache.value }
+        let favs = favoriteIDs
+        let filtered = movies.filter { favs.contains($0.id) }
+        let result = prioritizingPreferredLanguage(filtered, language: language) { lang, movie in
             lang.matches(name: movie.name, categoryName: movie.categoryName)
         }
+        favoriteMoviesCache = (key, result)
+        return result
     }
 
     var favoriteSeries: [VODSeries] {
-        let favs = series.filter { favoriteIDs.contains($0.id) }
-        return prioritizingPreferredLanguage(favs) { lang, show in
+        let language = settings.preferredLanguage
+        let key = FavoriteListKey(revision: seriesRevision, favoriteRevision: favoriteRevision, language: language)
+        if let cache = favoriteSeriesCache, cache.key == key { return cache.value }
+        let favs = favoriteIDs
+        let filtered = series.filter { favs.contains($0.id) }
+        let result = prioritizingPreferredLanguage(filtered, language: language) { lang, show in
             lang.matches(name: show.name, categoryName: show.categoryName)
         }
+        favoriteSeriesCache = (key, result)
+        return result
     }
 
     var filteredMovies: [VODMovie] {
+        let language = settings.preferredLanguage
+        let query = moviesFilterQuery
+        let categoryID = selectedMovieCategoryID
+        let sort = moviesSortOrder
+        let key = VODFilterKey(
+            revision: moviesRevision,
+            categoryID: categoryID,
+            query: query,
+            sort: sort,
+            language: language
+        )
+        if let cache = filteredMoviesCache, cache.key == key { return cache.value }
+        let result = computeFilteredMovies(categoryID: categoryID, query: query, sort: sort, language: language)
+        filteredMoviesCache = (key, result)
+        return result
+    }
+
+    private func computeFilteredMovies(
+        categoryID: String?,
+        query: String,
+        sort: VODSortOrder,
+        language: PreferredLanguage
+    ) -> [VODMovie] {
         var list = movies
-        if let catID = selectedMovieCategoryID {
-            list = list.filter { $0.categoryID == catID }
+        if let categoryID {
+            list = list.filter { $0.categoryID == categoryID }
         }
-        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if !query.isEmpty {
-            list = list.filter {
-                $0.name.lowercased().contains(query) || $0.categoryName.lowercased().contains(query)
-            }
+            let keys = movieSearchKeys
+            list = list.filter { (keys[$0.id] ?? "").contains(query) }
         }
-        switch vodSortOrder {
+        switch sort {
         case .recentlyAdded:
             list.sort { ($0.addedAt ?? .distantPast) > ($1.addedAt ?? .distantPast) }
         case .rating:
@@ -371,23 +573,44 @@ final class AppState {
         case .name:
             list.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         }
-        return prioritizingPreferredLanguage(list) { lang, movie in
+        return prioritizingPreferredLanguage(list, language: language) { lang, movie in
             lang.matches(name: movie.name, categoryName: movie.categoryName)
         }
     }
 
     var filteredSeries: [VODSeries] {
+        let language = settings.preferredLanguage
+        let query = seriesFilterQuery
+        let categoryID = selectedSeriesCategoryID
+        let sort = seriesSortOrder
+        let key = VODFilterKey(
+            revision: seriesRevision,
+            categoryID: categoryID,
+            query: query,
+            sort: sort,
+            language: language
+        )
+        if let cache = filteredSeriesCache, cache.key == key { return cache.value }
+        let result = computeFilteredSeries(categoryID: categoryID, query: query, sort: sort, language: language)
+        filteredSeriesCache = (key, result)
+        return result
+    }
+
+    private func computeFilteredSeries(
+        categoryID: String?,
+        query: String,
+        sort: VODSortOrder,
+        language: PreferredLanguage
+    ) -> [VODSeries] {
         var list = series
-        if let catID = selectedSeriesCategoryID {
-            list = list.filter { $0.categoryID == catID }
+        if let categoryID {
+            list = list.filter { $0.categoryID == categoryID }
         }
-        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if !query.isEmpty {
-            list = list.filter {
-                $0.name.lowercased().contains(query) || $0.categoryName.lowercased().contains(query)
-            }
+            let keys = seriesSearchKeys
+            list = list.filter { (keys[$0.id] ?? "").contains(query) }
         }
-        switch vodSortOrder {
+        switch sort {
         case .recentlyAdded:
             list.sort { ($0.lastModified ?? .distantPast) > ($1.lastModified ?? .distantPast) }
         case .rating:
@@ -395,23 +618,23 @@ final class AppState {
         case .name:
             list.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         }
-        return prioritizingPreferredLanguage(list) { lang, show in
+        return prioritizingPreferredLanguage(list, language: language) { lang, show in
             lang.matches(name: show.name, categoryName: show.categoryName)
         }
     }
 
     private func prioritizingPreferredLanguage<T>(
         _ items: [T],
+        language: PreferredLanguage,
         matches: (PreferredLanguage, T) -> Bool
     ) -> [T] {
-        let lang = settings.preferredLanguage
-        guard lang != .none, items.count > 1 else { return items }
+        guard language != .none, items.count > 1 else { return items }
         var preferred: [T] = []
         var others: [T] = []
         preferred.reserveCapacity(items.count / 4)
         others.reserveCapacity(items.count)
         for item in items {
-            if matches(lang, item) {
+            if matches(language, item) {
                 preferred.append(item)
             } else {
                 others.append(item)
@@ -529,29 +752,37 @@ final class AppState {
     }
 
     func bestResumableEpisode(for seriesID: String) -> WatchHistoryEntry? {
-        history.first { $0.item.kind == .series && $0.item.parentID == seriesID && $0.canResume }
+        seriesResumeBox(for: seriesID).entry
     }
 
     var continueWatchingMovies: [(movie: VODMovie, entry: WatchHistoryEntry)] {
-        let movieByID = Dictionary(uniqueKeysWithValues: movies.map { ($0.id, $0) })
-        return history.compactMap { entry in
-            guard entry.item.kind == .movie, entry.canResume, let movie = movieByID[entry.item.id] else {
+        let key = ContinueMoviesKey(moviesRevision: moviesRevision, historyRevision: historyRevision)
+        if let cache = continueWatchingMoviesCache, cache.key == key { return cache.value }
+        let index = moviesByID
+        let result = history.compactMap { entry -> (movie: VODMovie, entry: WatchHistoryEntry)? in
+            guard entry.item.kind == .movie, entry.canResume, let movie = index[entry.item.id] else {
                 return nil
             }
             return (movie, entry)
         }
+        continueWatchingMoviesCache = (key, result)
+        return result
     }
 
     var continueWatchingEpisodes: [(series: VODSeries?, entry: WatchHistoryEntry)] {
-        let seriesByID = Dictionary(uniqueKeysWithValues: series.map { ($0.id, $0) })
+        let key = ContinueEpisodesKey(seriesRevision: seriesRevision, historyRevision: historyRevision)
+        if let cache = continueWatchingEpisodesCache, cache.key == key { return cache.value }
+        let index = seriesByID
         var seenSeries = Set<String>()
-        return history.compactMap { entry in
+        let result = history.compactMap { entry -> (series: VODSeries?, entry: WatchHistoryEntry)? in
             guard entry.item.kind == .series, entry.canResume else { return nil }
             let key = entry.item.parentID ?? entry.item.id
             guard seenSeries.insert(key).inserted else { return nil }
-            let show = entry.item.parentID.flatMap { seriesByID[$0] }
+            let show = entry.item.parentID.flatMap { index[$0] }
             return (show, entry)
         }
+        continueWatchingEpisodesCache = (key, result)
+        return result
     }
 
     func nextEpisodeForCurrentPlayback() -> VODEpisode? {
@@ -626,8 +857,39 @@ final class AppState {
     }
 
     var selectedLiveChannel: LiveChannel? {
+        _ = liveChannelsRevision
         guard let selectedLiveChannelID else { return nil }
-        return liveChannels.first(where: { $0.id == selectedLiveChannelID })
+        return liveChannelsByID[selectedLiveChannelID]
+    }
+
+    func liveCategoryName(for id: String) -> String? {
+        _ = liveCategoriesRevision
+        return liveCategoriesByID[id]?.name
+    }
+
+    func movieCategoryName(for id: String) -> String? {
+        _ = movieCategoriesRevision
+        return movieCategoriesByID[id]?.name
+    }
+
+    func seriesCategoryName(for id: String) -> String? {
+        _ = seriesCategoriesRevision
+        return seriesCategoriesByID[id]?.name
+    }
+
+    func liveChannelCount(inCategoryID id: String) -> Int {
+        _ = liveChannelsRevision
+        return liveChannelCountsByCategoryID[id] ?? 0
+    }
+
+    func movieCount(inCategoryID id: String) -> Int {
+        _ = moviesRevision
+        return movieCountsByCategoryID[id] ?? 0
+    }
+
+    func seriesCount(inCategoryID id: String) -> Int {
+        _ = seriesRevision
+        return seriesCountsByCategoryID[id] ?? 0
     }
 
     // MARK: - Accounts
@@ -690,6 +952,7 @@ final class AppState {
         accounts[idx] = updated
         store.saveAccounts(accounts)
         if activeAccountID == updated.id {
+            clearDetailCaches()
             Task { await syncActiveAccount(includeEPG: true) }
         }
     }
@@ -703,6 +966,11 @@ final class AppState {
         if activeAccountID == account.id {
             activeAccountID = accounts.first?.id
             clearActiveCatalog()
+            clearDetailCaches()
+            selectedMovie = nil
+            selectedSeries = nil
+            moviesScrollAnchorID = nil
+            seriesScrollAnchorID = nil
             if let nextID = activeAccountID {
                 loadCachedCatalog(for: nextID)
             }
@@ -715,6 +983,11 @@ final class AppState {
         selectedLiveCategoryID = nil
         selectedMovieCategoryID = nil
         selectedSeriesCategoryID = nil
+        selectedMovie = nil
+        selectedSeries = nil
+        moviesScrollAnchorID = nil
+        seriesScrollAnchorID = nil
+        clearDetailCaches()
         epgDatabase = .empty
         shortEPGByChannelID = [:]
         loadCachedCatalog(for: id)
@@ -750,6 +1023,7 @@ final class AppState {
             movies = snapshot.movies
             seriesCategories = snapshot.seriesCategories
             series = snapshot.series
+            clearDetailCaches()
 
             let cached = CachedCatalog(
                 liveCategories: snapshot.liveCategories,
@@ -877,33 +1151,44 @@ final class AppState {
     // MARK: - VOD Details
 
     func fetchMovieDetails(for movie: VODMovie) async throws -> VODMovieDetails {
-        guard let account = accounts.first(where: { $0.id == movie.accountID }),
-              let baseURL = account.baseURL,
-              let password = KeychainStore.loadPassword(accountID: account.id) else {
-            return VODMovieDetails(movie: movie)
+        try await movieDetailCache.value(for: movie.id) { [weak self] in
+            guard let self else { throw CancellationError() }
+            guard let account = self.accounts.first(where: { $0.id == movie.accountID }),
+                  let baseURL = account.baseURL,
+                  let password = KeychainStore.loadPassword(accountID: account.id) else {
+                return VODMovieDetails(movie: movie)
+            }
+            return try await self.xtreamClient.fetchVODDetails(
+                movie: movie,
+                baseURL: baseURL,
+                username: account.username,
+                password: password,
+                userAgent: account.userAgent ?? self.settings.defaultUserAgent
+            )
         }
-        return try await xtreamClient.fetchVODDetails(
-            movie: movie,
-            baseURL: baseURL,
-            username: account.username,
-            password: password,
-            userAgent: account.userAgent ?? settings.defaultUserAgent
-        )
     }
 
     func fetchSeriesDetails(for series: VODSeries) async throws -> VODSeriesDetails {
-        guard let account = accounts.first(where: { $0.id == series.accountID }),
-              let baseURL = account.baseURL,
-              let password = KeychainStore.loadPassword(accountID: account.id) else {
-            throw XtreamError.authenticationFailed("Missing credentials for \(series.name).")
+        try await seriesDetailCache.value(for: series.id) { [weak self] in
+            guard let self else { throw CancellationError() }
+            guard let account = self.accounts.first(where: { $0.id == series.accountID }),
+                  let baseURL = account.baseURL,
+                  let password = KeychainStore.loadPassword(accountID: account.id) else {
+                throw XtreamError.authenticationFailed("Missing credentials for \(series.name).")
+            }
+            return try await self.xtreamClient.fetchSeriesDetails(
+                series: series,
+                baseURL: baseURL,
+                username: account.username,
+                password: password,
+                userAgent: account.userAgent ?? self.settings.defaultUserAgent
+            )
         }
-        return try await xtreamClient.fetchSeriesDetails(
-            series: series,
-            baseURL: baseURL,
-            username: account.username,
-            password: password,
-            userAgent: account.userAgent ?? settings.defaultUserAgent
-        )
+    }
+
+    func clearDetailCaches() {
+        movieDetailCache.clear()
+        seriesDetailCache.clear()
     }
 
     // MARK: - Playback
@@ -1159,7 +1444,7 @@ final class AppState {
     }
 
     func stepLiveChannel(by delta: Int) {
-        let list = filteredLiveChannels
+        let list = displayedLiveChannels
         guard !list.isEmpty else { return }
         let nextChannel: LiveChannel
         if let currentID = selectedLiveChannelID ?? playerEngine.currentItem?.id,
@@ -1178,7 +1463,7 @@ final class AppState {
             try? await Task.sleep(nanoseconds: 250_000_000)
             guard let self, !Task.isCancelled else { return }
             self.pendingChannelStepTask = nil
-            guard let channel = self.liveChannels.first(where: { $0.id == nextChannel.id }) ?? self.selectedLiveChannel else { return }
+            guard let channel = self.liveChannelsByID[nextChannel.id] ?? self.selectedLiveChannel else { return }
             self.playLiveChannel(channel)
         }
     }
@@ -1489,7 +1774,15 @@ final class AppState {
     }
 
     func historyEntry(for itemID: String) -> WatchHistoryEntry? {
-        history.first(where: { $0.id == itemID })
+        historyBox(for: itemID).entry
+    }
+
+    var historyCount: Int {
+        history.count
+    }
+
+    var recentHistory: [WatchHistoryEntry] {
+        history
     }
 
     func clearHistory() {
@@ -1510,8 +1803,13 @@ final class AppState {
 
     func clearCaches() async {
         store.clearAllCaches()
+        clearDetailCaches()
         await LogoCache.shared.clear()
         bannerMessage = "Image and catalog caches cleared."
+    }
+
+    func flushPendingPersistence() {
+        store.flushPendingWrites()
     }
 
     // MARK: - Private
@@ -1550,12 +1848,12 @@ final class AppState {
             clearActiveCatalog()
             return
         }
-        liveCategories = cached.liveCategories
-        liveChannels = cached.liveChannels
-        movieCategories = cached.movieCategories
-        movies = cached.movies
-        seriesCategories = cached.seriesCategories
-        series = cached.series
+        liveCategories = cached.liveCategories.deduplicatedByID()
+        liveChannels = cached.liveChannels.deduplicatedByID()
+        movieCategories = cached.movieCategories.deduplicatedByID()
+        movies = cached.movies.deduplicatedByID()
+        seriesCategories = cached.seriesCategories.deduplicatedByID()
+        series = cached.series.deduplicatedByID()
     }
 
     private func clearActiveCatalog() {
@@ -1565,5 +1863,359 @@ final class AppState {
         movies = []
         seriesCategories = []
         series = []
+    }
+
+    // MARK: - Search
+
+    func searchText(for section: NavigationSection) -> String {
+        switch section {
+        case .liveTV, .tvGuide: return liveSearchQuery
+        case .movies: return moviesSearchQuery
+        case .series: return seriesSearchQuery
+        default: return otherSearchQuery
+        }
+    }
+
+    func setSearchText(_ text: String, for section: NavigationSection) {
+        switch section {
+        case .liveTV, .tvGuide: liveSearchQuery = text
+        case .movies: moviesSearchQuery = text
+        case .series: seriesSearchQuery = text
+        default: otherSearchQuery = text
+        }
+    }
+
+    func browseSeries(_ show: VODSeries) {
+        selectedSeriesCategoryID = nil
+        seriesSearchQuery = ""
+        selectedSeries = show
+        selectedSection = .series
+    }
+
+    private enum SearchArea {
+        case live
+        case movies
+        case series
+    }
+
+    private static func normalizedSearchQuery(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private func scheduleSearchDebounce(for area: SearchArea) {
+        switch area {
+        case .live:
+            liveSearchDebounceTask?.cancel()
+            let normalized = Self.normalizedSearchQuery(liveSearchQuery)
+            if normalized.isEmpty {
+                liveSearchDebounceTask = nil
+                if !liveFilterQuery.isEmpty { liveFilterQuery = "" }
+                return
+            }
+            liveSearchDebounceTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                guard !Task.isCancelled, let self else { return }
+                if self.liveFilterQuery != normalized { self.liveFilterQuery = normalized }
+            }
+        case .movies:
+            moviesSearchDebounceTask?.cancel()
+            let normalized = Self.normalizedSearchQuery(moviesSearchQuery)
+            if normalized.isEmpty {
+                moviesSearchDebounceTask = nil
+                if !moviesFilterQuery.isEmpty { moviesFilterQuery = "" }
+                return
+            }
+            moviesSearchDebounceTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                guard !Task.isCancelled, let self else { return }
+                if self.moviesFilterQuery != normalized { self.moviesFilterQuery = normalized }
+            }
+        case .series:
+            seriesSearchDebounceTask?.cancel()
+            let normalized = Self.normalizedSearchQuery(seriesSearchQuery)
+            if normalized.isEmpty {
+                seriesSearchDebounceTask = nil
+                if !seriesFilterQuery.isEmpty { seriesFilterQuery = "" }
+                return
+            }
+            seriesSearchDebounceTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                guard !Task.isCancelled, let self else { return }
+                if self.seriesFilterQuery != normalized { self.seriesFilterQuery = normalized }
+            }
+        }
+    }
+
+    // MARK: - Indexes
+
+    private func rebuildLiveCategoryIndex() {
+        liveCategoriesByID = Dictionary(
+            liveCategories.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+    }
+
+    private func rebuildMovieCategoryIndex() {
+        movieCategoriesByID = Dictionary(
+            movieCategories.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+    }
+
+    private func rebuildSeriesCategoryIndex() {
+        seriesCategoriesByID = Dictionary(
+            seriesCategories.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+    }
+
+    private func rebuildLiveChannelIndex() {
+        var byID: [String: LiveChannel] = [:]
+        byID.reserveCapacity(liveChannels.count)
+        var counts: [String: Int] = [:]
+        var keys: [String: String] = [:]
+        keys.reserveCapacity(liveChannels.count)
+
+        for channel in liveChannels {
+            if byID[channel.id] == nil { byID[channel.id] = channel }
+            counts[channel.categoryID, default: 0] += 1
+            if keys[channel.id] == nil {
+                keys[channel.id] = (channel.name + "\n" + channel.categoryName).lowercased()
+            }
+        }
+        liveChannelsByID = byID
+        liveChannelCountsByCategoryID = counts
+        liveChannelSearchKeys = keys
+    }
+
+    private func rebuildMovieIndex() {
+        var byID: [String: VODMovie] = [:]
+        byID.reserveCapacity(movies.count)
+        var counts: [String: Int] = [:]
+        var keys: [String: String] = [:]
+        keys.reserveCapacity(movies.count)
+
+        for movie in movies {
+            if byID[movie.id] == nil { byID[movie.id] = movie }
+            counts[movie.categoryID, default: 0] += 1
+            if keys[movie.id] == nil {
+                keys[movie.id] = (movie.name + "\n" + movie.categoryName).lowercased()
+            }
+        }
+        moviesByID = byID
+        movieCountsByCategoryID = counts
+        movieSearchKeys = keys
+    }
+
+    private func rebuildSeriesIndex() {
+        var byID: [String: VODSeries] = [:]
+        byID.reserveCapacity(series.count)
+        var counts: [String: Int] = [:]
+        var keys: [String: String] = [:]
+        keys.reserveCapacity(series.count)
+
+        for show in series {
+            if byID[show.id] == nil { byID[show.id] = show }
+            counts[show.categoryID, default: 0] += 1
+            if keys[show.id] == nil {
+                keys[show.id] = (show.name + "\n" + show.categoryName).lowercased()
+            }
+        }
+        seriesByID = byID
+        seriesCountsByCategoryID = counts
+        seriesSearchKeys = keys
+    }
+
+    private func historyBox(for itemID: String) -> HistoryEntryBox {
+        if let box = historyBoxes[itemID] { return box }
+        let box = HistoryEntryBox()
+        historyBoxes[itemID] = box
+        return box
+    }
+
+    private func seriesResumeBox(for seriesID: String) -> HistoryEntryBox {
+        if let box = seriesResumeBoxes[seriesID] { return box }
+        let box = HistoryEntryBox()
+        seriesResumeBoxes[seriesID] = box
+        return box
+    }
+
+    private func rebuildHistoryIndex() {
+        var currentIDs = Set<String>()
+        currentIDs.reserveCapacity(history.count)
+        var bestBySeries: [String: WatchHistoryEntry] = [:]
+
+        for entry in history {
+            currentIDs.insert(entry.id)
+            let box: HistoryEntryBox
+            if let existing = historyBoxes[entry.id] {
+                box = existing
+            } else {
+                box = HistoryEntryBox()
+                historyBoxes[entry.id] = box
+            }
+            if box.entry != entry {
+                box.entry = entry
+            }
+            if entry.item.kind == .series,
+               entry.canResume,
+               let seriesID = entry.item.parentID,
+               bestBySeries[seriesID] == nil {
+                bestBySeries[seriesID] = entry
+            }
+        }
+
+        for id in historyIndexedItemIDs where !currentIDs.contains(id) {
+            if let box = historyBoxes.removeValue(forKey: id), box.entry != nil {
+                box.entry = nil
+            }
+        }
+        historyIndexedItemIDs = currentIDs
+
+        for seriesID in resumableSeriesIDs where bestBySeries[seriesID] == nil {
+            if let box = seriesResumeBoxes.removeValue(forKey: seriesID), box.entry != nil {
+                box.entry = nil
+            }
+        }
+        for (seriesID, entry) in bestBySeries {
+            let box: HistoryEntryBox
+            if let existing = seriesResumeBoxes[seriesID] {
+                box = existing
+            } else {
+                box = HistoryEntryBox()
+                seriesResumeBoxes[seriesID] = box
+            }
+            if box.entry != entry {
+                box.entry = entry
+            }
+        }
+        resumableSeriesIDs = Set(bestBySeries.keys)
+    }
+}
+
+// MARK: - Observation helpers
+
+@Observable
+final class HistoryEntryBox {
+    var entry: WatchHistoryEntry?
+
+    init(entry: WatchHistoryEntry? = nil) {
+        self.entry = entry
+    }
+}
+
+private struct CategoryListKey: Equatable {
+    let revision: Int
+    let language: PreferredLanguage
+}
+
+private struct VODFilterKey: Equatable {
+    let revision: Int
+    let categoryID: String?
+    let query: String
+    let sort: VODSortOrder
+    let language: PreferredLanguage
+}
+
+private struct LiveFilterKey: Equatable {
+    let revision: Int
+    let categoryID: String?
+    let query: String
+    let language: PreferredLanguage
+}
+
+private struct FavoriteListKey: Equatable {
+    let revision: Int
+    let favoriteRevision: Int
+    let language: PreferredLanguage
+}
+
+private struct LiveDisplayedKey: Equatable {
+    let live: LiveFilterKey
+    let favoritesOnly: Bool
+    let favoriteRevision: Int
+}
+
+private struct ContinueMoviesKey: Equatable {
+    let moviesRevision: Int
+    let historyRevision: Int
+}
+
+private struct ContinueEpisodesKey: Equatable {
+    let seriesRevision: Int
+    let historyRevision: Int
+}
+
+/// Small in-memory cache for detail requests with a TTL, bounded size, and
+/// coalescing of concurrent requests for the same key.
+@MainActor
+final class DetailFetchCache<Value> {
+    private struct Entry {
+        let value: Value
+        let storedAt: Date
+    }
+
+    private struct InFlight {
+        let id: UUID
+        let task: Task<Value, Error>
+    }
+
+    private var entries: [String: Entry] = [:]
+    private var inFlight: [String: InFlight] = [:]
+    private let ttl: TimeInterval
+    private let maxEntries: Int
+    private let now: () -> Date
+
+    init(ttl: TimeInterval = 600, maxEntries: Int = 64, now: @escaping () -> Date = Date.init) {
+        self.ttl = ttl
+        self.maxEntries = maxEntries
+        self.now = now
+    }
+
+    func value(for key: String, load: @escaping @MainActor () async throws -> Value) async throws -> Value {
+        if let entry = entries[key], now().timeIntervalSince(entry.storedAt) < ttl {
+            return entry.value
+        }
+        if let existing = inFlight[key] {
+            return try await existing.task.value
+        }
+
+        let token = UUID()
+        let task = Task { @MainActor in try await load() }
+        inFlight[key] = InFlight(id: token, task: task)
+        do {
+            let value = try await task.value
+            guard inFlight[key]?.id == token else {
+                throw CancellationError()
+            }
+            inFlight[key] = nil
+            store(value, for: key)
+            return value
+        } catch {
+            if inFlight[key]?.id == token {
+                inFlight[key] = nil
+            }
+            throw error
+        }
+    }
+
+    func clear() {
+        entries.removeAll()
+        let tasks = inFlight.values.map(\.task)
+        inFlight.removeAll()
+        for task in tasks { task.cancel() }
+    }
+
+    private func store(_ value: Value, for key: String) {
+        entries[key] = Entry(value: value, storedAt: now())
+        if entries.count > maxEntries {
+            let overflow = entries.count - maxEntries
+            let oldest = entries
+                .sorted { $0.value.storedAt < $1.value.storedAt }
+                .prefix(overflow)
+            for (key, _) in oldest {
+                entries.removeValue(forKey: key)
+            }
+        }
     }
 }

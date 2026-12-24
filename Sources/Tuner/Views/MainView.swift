@@ -20,7 +20,7 @@ struct MainView: View {
                         .background(Color(nsColor: NSColor(calibratedRed: 0.06, green: 0.065, blue: 0.08, alpha: 1)))
                 }
                 .searchable(
-                    text: $bindable.searchQuery,
+                    text: searchBinding,
                     placement: .toolbar,
                     prompt: searchPrompt
                 )
@@ -147,6 +147,13 @@ struct MainView: View {
                     .transition(.opacity)
             }
         }
+    }
+
+    private var searchBinding: Binding<String> {
+        Binding(
+            get: { state.searchText(for: state.selectedSection) },
+            set: { state.setSearchText($0, for: state.selectedSection) }
+        )
     }
 
     private var searchPrompt: String {

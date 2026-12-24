@@ -3,15 +3,12 @@ import TunerCore
 
 struct MoviesView: View {
     @Environment(AppState.self) private var state
-    @State private var selectedMovie: VODMovie?
 
     private let columns = [
         GridItem(.adaptive(minimum: 150, maximum: 190), spacing: 18)
     ]
 
     var body: some View {
-        @Bindable var bindable = state
-
         VStack(spacing: 0) {
             if state.isShowingMoviePlayer && state.playerEngine.currentItem?.kind == .movie {
                 HSplitView {
@@ -29,7 +26,7 @@ struct MoviesView: View {
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Picker("Sort", selection: $bindable.vodSortOrder) {
+                    Picker("Sort", selection: moviesSortBinding) {
                         ForEach(VODSortOrder.allCases) { order in
                             Text(order.rawValue).tag(order)
                         }
@@ -53,61 +50,31 @@ struct MoviesView: View {
                 } else {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 20) {
-                            if state.searchQuery.isEmpty && state.selectedMovieCategoryID == nil && !state.continueWatchingMovies.isEmpty {
-                                continueWatchingSection
-                            }
+                            MoviesContinueWatchingSection()
 
                             LazyVGrid(columns: columns, spacing: 22) {
                                 ForEach(state.filteredMovies) { movie in
-                                    movieCard(movie)
-                                        .onTapGesture { selectedMovie = movie }
-                                        .contextMenu {
-                                            let entry = state.historyEntry(for: movie.id)
-                                            Button {
-                                                state.playItem(movie.asPlayableItem(), resume: true)
-                                            } label: {
-                                                Label(entry?.canResume == true ? "Resume Movie" : "Play Movie", systemImage: "play.fill")
-                                            }
-                                            if entry?.canResume == true {
-                                                Button {
-                                                    state.playItem(movie.asPlayableItem(), resume: false)
-                                                } label: {
-                                                    Label("Start Over", systemImage: "arrow.counterclockwise")
-                                                }
-                                            }
-                                            Button {
-                                                state.openInExternalPlayer(movie.asPlayableItem())
-                                            } label: {
-                                                Label("Open in External Player", systemImage: "arrow.up.right.square")
-                                            }
-                                            Divider()
-                                            Button {
-                                                state.toggleFavorite(movie.id)
-                                            } label: {
-                                                Label(
-                                                    state.isFavorite(movie.id) ? "Remove from Favorites" : "Add to Favorites",
-                                                    systemImage: state.isFavorite(movie.id) ? "star.slash" : "star"
-                                                )
-                                            }
-                                            PlaylistContextMenu(item: movie.asPlayableItem())
-                                        }
+                                    MovieCard(movie: movie)
+                                        .onTapGesture { state.selectedMovie = movie }
                                 }
                             }
+                            .scrollTargetLayout()
                         }
                         .padding(20)
                     }
+                    .scrollPosition(id: moviesScrollPositionBinding)
                 }
             }
         }
         .overlay {
-            if let movie = selectedMovie {
+            if let movie = state.selectedMovie {
                 ZStack {
                     Color.black.opacity(0.58)
                         .ignoresSafeArea()
                         .contentShape(Rectangle())
-                        .onTapGesture { selectedMovie = nil }
+                        .onTapGesture { state.selectedMovie = nil }
 
-                    MovieDetailSheet(movie: movie, onDismiss: { selectedMovie = nil })
+                    MovieDetailSheet(movie: movie, onDismiss: { state.selectedMovie = nil })
                         .environment(state)
                         .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -118,118 +85,29 @@ struct MoviesView: View {
                         .shadow(color: .black.opacity(0.65), radius: 28, y: 12)
                 }
                 .transition(.opacity)
-                .onExitCommand { selectedMovie = nil }
+                .onExitCommand { state.selectedMovie = nil }
             }
         }
-        .animation(.easeInOut(duration: 0.16), value: selectedMovie?.id)
+        .animation(.easeInOut(duration: 0.16), value: state.selectedMovie?.id)
     }
 
-    private var continueWatchingSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Continue Watching")
-                .font(.headline)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 14) {
-                    ForEach(state.continueWatchingMovies.prefix(12), id: \.movie.id) { pair in
-                        VStack(alignment: .leading, spacing: 6) {
-                            ZStack(alignment: .bottomLeading) {
-                                CachedImageView(
-                                    url: pair.movie.posterURL,
-                                    fallbackText: pair.movie.name,
-                                    contentMode: .fill,
-                                    cornerRadius: 10
-                                )
-                                .frame(width: 210, height: 118)
-                                .clipped()
-
-                                LinearGradient(
-                                    colors: [.clear, .black.opacity(0.85)],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                )
-                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                                VStack(alignment: .leading, spacing: 4) {
-                                    HStack(spacing: 6) {
-                                        Image(systemName: "play.circle.fill")
-                                            .font(.title3)
-                                            .foregroundStyle(.white)
-                                        Text(pair.movie.name)
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(.white)
-                                            .lineLimit(1)
-                                    }
-                                    ProgressView(value: pair.entry.progress)
-                                        .tint(.accentColor)
-                                }
-                                .padding(10)
-                            }
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .strokeBorder(.white.opacity(0.12), lineWidth: 1)
-                            )
-                        }
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            state.playItem(pair.movie.asPlayableItem(), resume: true)
-                        }
-                    }
-                }
-            }
-        }
+    private var moviesSortBinding: Binding<VODSortOrder> {
+        Binding(
+            get: { state.moviesSortOrder },
+            set: { state.moviesSortOrder = $0 }
+        )
     }
 
-    private func movieCard(_ movie: VODMovie) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            ZStack(alignment: .topTrailing) {
-                CachedImageView(
-                    url: movie.posterURL,
-                    fallbackText: movie.name,
-                    contentMode: .fill,
-                    cornerRadius: 10
-                )
-                .aspectRatio(2 / 3, contentMode: .fit)
-
-                if let rating = movie.rating, rating > 0 {
-                    Text(String(format: "★ %.1f", rating))
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(.yellow)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
-                        .background(.black.opacity(0.75), in: Capsule())
-                        .padding(6)
-                }
-            }
-
-            if let entry = state.historyEntry(for: movie.id), entry.canResume {
-                ProgressView(value: entry.progress)
-                    .tint(.accentColor)
-            }
-
-            Text(movie.name)
-                .font(.callout.weight(.medium))
-                .lineLimit(2)
-
-            HStack(spacing: 6) {
-                if let year = movie.year {
-                    Text(year)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                Text(movie.containerExtension.uppercased())
-                    .font(.system(size: 9, weight: .bold, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 1)
-                    .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 3))
-            }
-        }
-        .contentShape(Rectangle())
+    private var moviesScrollPositionBinding: Binding<String?> {
+        Binding(
+            get: { state.moviesScrollAnchorID },
+            set: { state.moviesScrollAnchorID = $0 }
+        )
     }
 
     private var headerTitle: String {
         if let catID = state.selectedMovieCategoryID,
-           let name = state.movieCategories.first(where: { $0.id == catID })?.name {
+           let name = state.movieCategoryName(for: catID) {
             return name
         }
         return "Movies"
@@ -262,38 +140,7 @@ struct MoviesView: View {
 
             List {
                 ForEach(state.filteredMovies) { movie in
-                    movieListRow(movie)
-                        .contentShape(Rectangle())
-                        .contextMenu {
-                            let entry = state.historyEntry(for: movie.id)
-                            Button {
-                                state.playItem(movie.asPlayableItem(), resume: true)
-                            } label: {
-                                Label(entry?.canResume == true ? "Resume Movie" : "Play Movie", systemImage: "play.fill")
-                            }
-                            if entry?.canResume == true {
-                                Button {
-                                    state.playItem(movie.asPlayableItem(), resume: false)
-                                } label: {
-                                    Label("Start Over", systemImage: "arrow.counterclockwise")
-                                }
-                            }
-                            Button {
-                                state.openInExternalPlayer(movie.asPlayableItem())
-                            } label: {
-                                Label("Open in External Player", systemImage: "arrow.up.right.square")
-                            }
-                            Divider()
-                            Button {
-                                state.toggleFavorite(movie.id)
-                            } label: {
-                                Label(
-                                    state.isFavorite(movie.id) ? "Remove from Favorites" : "Add to Favorites",
-                                    systemImage: state.isFavorite(movie.id) ? "star.slash" : "star"
-                                )
-                            }
-                            PlaylistContextMenu(item: movie.asPlayableItem())
-                        }
+                    MovieListRow(movie: movie)
                         .listRowInsets(EdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8))
                         .listRowBackground(
                             RoundedRectangle(cornerRadius: 8)
@@ -306,12 +153,176 @@ struct MoviesView: View {
         }
         .background(Color.black.opacity(0.18))
     }
+}
 
-    private func movieListRow(_ movie: VODMovie) -> some View {
-        let selected = state.playerEngine.currentItem?.id == movie.id
+private struct MoviesContinueWatchingSection: View {
+    @Environment(AppState.self) private var state
+
+    var body: some View {
+        let pairs = state.continueWatchingMovies
+        if state.moviesFilterQuery.isEmpty && state.selectedMovieCategoryID == nil && !pairs.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Continue Watching")
+                    .font(.headline)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 14) {
+                        ForEach(pairs.prefix(12), id: \.movie.id) { pair in
+                            MovieContinueWatchingCard(movie: pair.movie)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct MovieContinueWatchingCard: View {
+    @Environment(AppState.self) private var state
+    let movie: VODMovie
+
+    var body: some View {
         let entry = state.historyEntry(for: movie.id)
 
-        return HStack(spacing: 10) {
+        VStack(alignment: .leading, spacing: 6) {
+            ZStack(alignment: .bottomLeading) {
+                CachedImageView(
+                    url: movie.posterURL,
+                    fallbackText: movie.name,
+                    contentMode: .fill,
+                    cornerRadius: 10
+                )
+                .frame(width: 210, height: 118)
+                .clipped()
+
+                LinearGradient(
+                    colors: [.clear, .black.opacity(0.85)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "play.circle.fill")
+                            .font(.title3)
+                            .foregroundStyle(.white)
+                        Text(movie.name)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                    }
+                    ProgressView(value: entry?.progress ?? 0)
+                        .tint(.accentColor)
+                }
+                .padding(10)
+            }
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(.white.opacity(0.12), lineWidth: 1)
+            )
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            state.playItem(movie.asPlayableItem(), resume: true)
+        }
+    }
+}
+
+private struct MovieCard: View {
+    @Environment(AppState.self) private var state
+    let movie: VODMovie
+
+    var body: some View {
+        let entry = state.historyEntry(for: movie.id)
+        let isFavorite = state.isFavorite(movie.id)
+
+        VStack(alignment: .leading, spacing: 7) {
+            ZStack(alignment: .topTrailing) {
+                CachedImageView(
+                    url: movie.posterURL,
+                    fallbackText: movie.name,
+                    contentMode: .fill,
+                    cornerRadius: 10
+                )
+                .aspectRatio(2 / 3, contentMode: .fit)
+
+                if let rating = movie.rating, rating > 0 {
+                    Text(String(format: "★ %.1f", rating))
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.yellow)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(.black.opacity(0.75), in: Capsule())
+                        .padding(6)
+                }
+            }
+
+            if let entry, entry.canResume {
+                ProgressView(value: entry.progress)
+                    .tint(.accentColor)
+            }
+
+            Text(movie.name)
+                .font(.callout.weight(.medium))
+                .lineLimit(2)
+
+            HStack(spacing: 6) {
+                if let year = movie.year {
+                    Text(year)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Text(movie.containerExtension.uppercased())
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 3))
+            }
+        }
+        .contentShape(Rectangle())
+        .contextMenu {
+            Button {
+                state.playItem(movie.asPlayableItem(), resume: true)
+            } label: {
+                Label(entry?.canResume == true ? "Resume Movie" : "Play Movie", systemImage: "play.fill")
+            }
+            if entry?.canResume == true {
+                Button {
+                    state.playItem(movie.asPlayableItem(), resume: false)
+                } label: {
+                    Label("Start Over", systemImage: "arrow.counterclockwise")
+                }
+            }
+            Button {
+                state.openInExternalPlayer(movie.asPlayableItem())
+            } label: {
+                Label("Open in External Player", systemImage: "arrow.up.right.square")
+            }
+            Divider()
+            Button {
+                state.toggleFavorite(movie.id)
+            } label: {
+                Label(
+                    isFavorite ? "Remove from Favorites" : "Add to Favorites",
+                    systemImage: isFavorite ? "star.slash" : "star"
+                )
+            }
+            PlaylistContextMenu(item: movie.asPlayableItem())
+        }
+    }
+}
+
+private struct MovieListRow: View {
+    @Environment(AppState.self) private var state
+    let movie: VODMovie
+
+    var body: some View {
+        let selected = state.playerEngine.currentItem?.id == movie.id
+        let entry = state.historyEntry(for: movie.id)
+        let isFavorite = state.isFavorite(movie.id)
+
+        HStack(spacing: 10) {
             CachedImageView(url: movie.posterURL, fallbackText: movie.name, contentMode: .fill, cornerRadius: 5)
                 .frame(width: 32, height: 46)
 
@@ -347,9 +358,9 @@ struct MoviesView: View {
             Button {
                 state.toggleFavorite(movie.id)
             } label: {
-                Image(systemName: state.isFavorite(movie.id) ? "star.fill" : "star")
+                Image(systemName: isFavorite ? "star.fill" : "star")
                     .font(.system(size: 11))
-                    .foregroundStyle(state.isFavorite(movie.id) ? .yellow : .secondary.opacity(0.5))
+                    .foregroundStyle(isFavorite ? .yellow : .secondary.opacity(0.5))
             }
             .buttonStyle(.plain)
         }
@@ -357,6 +368,35 @@ struct MoviesView: View {
         .contentShape(Rectangle())
         .onTapGesture {
             state.playItem(movie.asPlayableItem(), resume: true)
+        }
+        .contextMenu {
+            Button {
+                state.playItem(movie.asPlayableItem(), resume: true)
+            } label: {
+                Label(entry?.canResume == true ? "Resume Movie" : "Play Movie", systemImage: "play.fill")
+            }
+            if entry?.canResume == true {
+                Button {
+                    state.playItem(movie.asPlayableItem(), resume: false)
+                } label: {
+                    Label("Start Over", systemImage: "arrow.counterclockwise")
+                }
+            }
+            Button {
+                state.openInExternalPlayer(movie.asPlayableItem())
+            } label: {
+                Label("Open in External Player", systemImage: "arrow.up.right.square")
+            }
+            Divider()
+            Button {
+                state.toggleFavorite(movie.id)
+            } label: {
+                Label(
+                    isFavorite ? "Remove from Favorites" : "Add to Favorites",
+                    systemImage: isFavorite ? "star.slash" : "star"
+                )
+            }
+            PlaylistContextMenu(item: movie.asPlayableItem())
         }
     }
 }

@@ -298,6 +298,10 @@ final class PersistenceStore {
     private let fileManager = FileManager.default
     private let baseDirectory: URL
     private let catalogDirectory: URL
+    private let writeQueue = DispatchQueue(label: "com.tuner.persistence.write", qos: .utility)
+    private let pendingLock = NSLock()
+    private var pendingWrites: [String: () -> Void] = [:]
+    private var isWriteWorkerScheduled = false
 
     private let encoder: JSONEncoder = {
         let enc = JSONEncoder()
@@ -335,7 +339,7 @@ final class PersistenceStore {
     }
 
     func saveAccounts(_ accounts: [XtreamAccount]) {
-        write(accounts, to: accountsURL)
+        enqueueWrite(accounts, to: accountsURL)
     }
 
     func loadFavoriteIDs() -> Set<String> {
@@ -343,7 +347,7 @@ final class PersistenceStore {
     }
 
     func saveFavoriteIDs(_ ids: Set<String>) {
-        write(Array(ids).sorted(), to: favoritesURL)
+        enqueueWrite(Array(ids).sorted(), to: favoritesURL)
     }
 
     func loadPlaylists() -> [UserPlaylist] {
@@ -351,7 +355,7 @@ final class PersistenceStore {
     }
 
     func savePlaylists(_ playlists: [UserPlaylist]) {
-        write(playlists, to: playlistsURL)
+        enqueueWrite(playlists, to: playlistsURL)
     }
 
     func loadHistory() -> [WatchHistoryEntry] {
@@ -359,7 +363,7 @@ final class PersistenceStore {
     }
 
     func saveHistory(_ history: [WatchHistoryEntry]) {
-        write(history, to: historyURL)
+        enqueueWrite(history, to: historyURL)
     }
 
     func loadSettings() -> AppSettings {
@@ -372,7 +376,7 @@ final class PersistenceStore {
     }
 
     func saveSettings(_ settings: AppSettings) {
-        write(settings, to: settingsURL)
+        enqueueWrite(settings, to: settingsURL)
     }
 
     func loadCatalog(for accountID: UUID) -> CachedCatalog? {
@@ -380,16 +384,35 @@ final class PersistenceStore {
     }
 
     func saveCatalog(_ catalog: CachedCatalog, for accountID: UUID) {
-        write(catalog, to: catalogURL(for: accountID))
+        enqueueWrite(catalog, to: catalogURL(for: accountID))
     }
 
     func deleteCatalog(for accountID: UUID) {
-        try? fileManager.removeItem(at: catalogURL(for: accountID))
+        let url = catalogURL(for: accountID)
+        pendingLock.lock()
+        pendingWrites.removeValue(forKey: url.path)
+        pendingLock.unlock()
+        writeQueue.sync {
+            try? self.fileManager.removeItem(at: url)
+        }
     }
 
     func clearAllCaches() {
-        try? fileManager.removeItem(at: catalogDirectory)
-        try? fileManager.createDirectory(at: catalogDirectory, withIntermediateDirectories: true)
+        let catalogPrefix = catalogDirectory.path
+        pendingLock.lock()
+        pendingWrites = pendingWrites.filter { !$0.key.hasPrefix(catalogPrefix) }
+        pendingLock.unlock()
+        writeQueue.sync {
+            try? self.fileManager.removeItem(at: self.catalogDirectory)
+            try? self.fileManager.createDirectory(at: self.catalogDirectory, withIntermediateDirectories: true)
+        }
+    }
+
+    /// Blocks until every queued write has been persisted. Use at app termination.
+    func flushPendingWrites() {
+        writeQueue.sync {
+            self.drainPendingWrites()
+        }
     }
 
     private func read<T: Decodable>(_ type: T.Type, from url: URL) -> T? {
@@ -400,5 +423,38 @@ final class PersistenceStore {
     private func write<T: Encodable>(_ value: T, to url: URL) {
         guard let data = try? encoder.encode(value) else { return }
         try? data.write(to: url, options: .atomic)
+    }
+
+    private func enqueueWrite<T: Encodable>(_ value: T, to url: URL) {
+        let key = url.path
+        pendingLock.lock()
+        pendingWrites[key] = { [weak self] in
+            self?.write(value, to: url)
+        }
+        let shouldSchedule = !isWriteWorkerScheduled
+        if shouldSchedule { isWriteWorkerScheduled = true }
+        pendingLock.unlock()
+        if shouldSchedule {
+            writeQueue.async { [weak self] in
+                self?.drainPendingWrites()
+            }
+        }
+    }
+
+    private func drainPendingWrites() {
+        while true {
+            pendingLock.lock()
+            if pendingWrites.isEmpty {
+                isWriteWorkerScheduled = false
+                pendingLock.unlock()
+                return
+            }
+            let batch = pendingWrites
+            pendingWrites.removeAll()
+            pendingLock.unlock()
+            for work in batch.values {
+                work()
+            }
+        }
     }
 }

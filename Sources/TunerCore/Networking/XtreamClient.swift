@@ -341,8 +341,13 @@ public struct XtreamClient: Sendable {
         )
 
         let rawCats = (try? decode([XtreamCategoryDTO].self, from: await catData)) ?? []
-        let categories = rawCats.map { CategoryItem(id: $0.categoryID, name: $0.categoryName) }
-        let categoryMap = Dictionary(uniqueKeysWithValues: categories.map { ($0.id, $0.name) })
+        let categories = rawCats
+            .map { CategoryItem(id: $0.categoryID, name: $0.categoryName) }
+            .deduplicatedByID()
+        let categoryMap = Dictionary(
+            categories.map { ($0.id, $0.name) },
+            uniquingKeysWith: { first, _ in first }
+        )
 
         let rawStreams = try decode([XtreamLiveStreamDTO].self, from: await streamData)
         let channels = rawStreams.compactMap { dto -> LiveChannel? in
@@ -380,6 +385,7 @@ public struct XtreamClient: Sendable {
                 fallbackURLs: fallbacks
             )
         }
+        .deduplicatedByID()
         return (categories, channels)
     }
 
@@ -400,8 +406,13 @@ public struct XtreamClient: Sendable {
         )
 
         let rawCats = (try? decode([XtreamCategoryDTO].self, from: await catData)) ?? []
-        let categories = rawCats.map { CategoryItem(id: $0.categoryID, name: $0.categoryName) }
-        let categoryMap = Dictionary(uniqueKeysWithValues: categories.map { ($0.id, $0.name) })
+        let categories = rawCats
+            .map { CategoryItem(id: $0.categoryID, name: $0.categoryName) }
+            .deduplicatedByID()
+        let categoryMap = Dictionary(
+            categories.map { ($0.id, $0.name) },
+            uniquingKeysWith: { first, _ in first }
+        )
 
         let rawMovies = try decode([XtreamVODStreamDTO].self, from: await streamData)
         let movies = rawMovies.compactMap { dto -> VODMovie? in
@@ -432,6 +443,7 @@ public struct XtreamClient: Sendable {
                 directSourceURL: dto.directSource?.nilIfBlank.flatMap { URL(string: $0) }
             )
         }
+        .deduplicatedByID()
         return (categories, movies)
     }
 
@@ -485,8 +497,13 @@ public struct XtreamClient: Sendable {
         )
 
         let rawCats = (try? decode([XtreamCategoryDTO].self, from: await catData)) ?? []
-        let categories = rawCats.map { CategoryItem(id: $0.categoryID, name: $0.categoryName) }
-        let categoryMap = Dictionary(uniqueKeysWithValues: categories.map { ($0.id, $0.name) })
+        let categories = rawCats
+            .map { CategoryItem(id: $0.categoryID, name: $0.categoryName) }
+            .deduplicatedByID()
+        let categoryMap = Dictionary(
+            categories.map { ($0.id, $0.name) },
+            uniquingKeysWith: { first, _ in first }
+        )
 
         let rawSeries = try decode([XtreamSeriesDTO].self, from: await seriesData)
         let series = rawSeries.map { dto in
@@ -510,6 +527,7 @@ public struct XtreamClient: Sendable {
                 userAgent: userAgent
             )
         }
+        .deduplicatedByID()
         return (categories, series)
     }
 
@@ -530,8 +548,9 @@ public struct XtreamClient: Sendable {
         )
         let dto = try decode(XtreamSeriesInfoResponse.self, from: data)
         var seasons: [Int: [VODEpisode]] = [:]
+        var seenEpisodeIDs = Set<String>()
 
-        for (seasonKey, rawEpisodes) in dto.episodes ?? [:] {
+        for (seasonKey, rawEpisodes) in (dto.episodes ?? [:]).sorted(by: { $0.key < $1.key }) {
             let fallbackSeason = Int(seasonKey) ?? 1
             let mapped = rawEpisodes.compactMap { ep -> VODEpisode? in
                 let ext = ep.containerExtension?.nilIfBlank ?? "mp4"
@@ -559,7 +578,9 @@ public struct XtreamClient: Sendable {
                     userAgent: userAgent
                 )
             }
+            .deduplicatedByID()
             .sorted { $0.episodeNumber < $1.episodeNumber }
+            .filter { seenEpisodeIDs.insert($0.id).inserted }
 
             if !mapped.isEmpty {
                 seasons[fallbackSeason] = mapped
