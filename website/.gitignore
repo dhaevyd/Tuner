@@ -1,0 +1,7 @@
+data/
+__pycache__/
+*.pyc
+*.apk
+*.dmg
+*.zip
+.env

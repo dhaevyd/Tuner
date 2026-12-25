@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Tuner Admin — CMS &amp; Release Manager</title>
+  <link rel="icon" type="image/png" href="/assets/app-icon.png" />
+  <link rel="stylesheet" href="/admin.css" />
+</head>
+<body>
+  <div class="ambient-glow" aria-hidden="true"></div>
+
+  <!-- Loading -->
+  <div class="auth-shell" id="loading-view">
+    <div class="auth-card center">
+      <img src="/assets/app-icon.png" alt="Tuner" class="auth-icon" />
+      <p class="muted">Loading admin panel…</p>
+    </div>
+  </div>
+
+  <!-- Setup / Login -->
+  <div class="auth-shell" id="auth-view" hidden>
+    <form class="auth-card" id="auth-form">
+      <div class="auth-brand">
+        <img src="/assets/app-icon.png" alt="Tuner" class="auth-icon" />
+        <div>
+          <h1 id="auth-title">Tuner Admin</h1>
+          <p class="muted" id="auth-subtitle">Sign in to manage releases, uploads, and site content.</p>
+        </div>
+      </div>
+
+      <div class="notice-box" id="env-missing-notice" hidden>
+        Set <code>ADMIN_USER</code> and <code>ADMIN_PASSWORD</code> in your container/process environment to enable password sign-in.
+      </div>
+
+      <div class="field">
+        <label for="auth-username">Username</label>
+        <input id="auth-username" name="username" type="text" autocomplete="username" required placeholder="admin" />
+      </div>
+
+      <div class="field">
+        <label for="auth-password">Password</label>
+        <input id="auth-password" name="password" type="password" autocomplete="current-password" required placeholder="••••••••" />
+      </div>
+
+      <p class="error-text" id="auth-error" hidden></p>
+
+      <button type="submit" class="btn btn-primary btn-block" id="auth-submit">Sign In</button>
+
+      <div class="divider-row" id="passkey-login-divider" hidden><span>or</span></div>
+      <button type="button" class="btn btn-secondary btn-block" id="passkey-login-btn" hidden>
+        🔑 Sign in with Passkey
+      </button>
+
+      <a href="/" class="back-link">← Back to public site</a>
+    </form>
+  </div>
+
+  <!-- Main Dashboard -->
+  <div class="admin-app" id="dashboard-view" hidden>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand">
+          <img src="/assets/app-icon.png" alt="Tuner" class="brand-icon" />
+          <strong>Tuner</strong>
+          <span class="pill">Admin CMS</span>
+        </div>
+
+        <div class="topbar-actions">
+          <span class="user-chip" id="admin-user-chip">admin</span>
+          <a href="/" target="_blank" rel="noopener" class="btn btn-secondary btn-sm">View Site ↗</a>
+          <button class="btn btn-ghost btn-sm" id="logout-btn">Sign Out</button>
+        </div>
+      </div>
+    </header>
+
+    <main class="container main-content">
+      <div class="tab-bar" role="tablist">
+        <button class="tab-btn is-active" data-tab="releases">Releases &amp; Uploads</button>
+        <button class="tab-btn" data-tab="appstore">App Store Button</button>
+        <button class="tab-btn" data-tab="content">Site Content</button>
+        <button class="tab-btn" data-tab="security">Security</button>
+      </div>
+
+      <!-- Tab: Releases & Uploads -->
+      <section class="tab-panel is-active" data-panel="releases">
+        <div class="panel-head">
+          <h2>Installers &amp; Releases</h2>
+          <p class="muted">Upload your macOS <code>.dmg</code> and Android TV <code>.apk</code> binaries, edit release metadata, and toggle publish state.</p>
+        </div>
+
+        <div class="release-grid">
+          <!-- macOS -->
+          <article class="card" id="admin-card-macos">
+            <div class="card-head">
+              <div>
+                <h3>macOS Installer</h3>
+                <p class="muted small">Accepts <code>.dmg</code> or <code>.zip</code></p>
+              </div>
+              <span class="status-badge" id="badge-macos">Draft</span>
+            </div>
+
+            <div class="dropzone" data-platform="macos">
+              <input type="file" accept=".dmg,.zip" id="file-macos" hidden />
+              <div class="dz-text">
+                <strong>Drop Tuner.dmg here</strong>
+                <span>or click to choose a file</span>
+              </div>
+              <div class="progress-wrap" id="progress-wrap-macos" hidden>
+                <div class="progress-bar"><span id="progress-bar-macos"></span></div>
+                <small id="progress-label-macos">0%</small>
+              </div>
+            </div>
+
+            <div class="file-meta" id="meta-macos">
+              <div><label>File</label><span id="meta-file-macos">None uploaded</span></div>
+              <div><label>Size</label><span id="meta-size-macos">—</span></div>
+              <div><label>SHA-256</label><code id="meta-sha-macos">—</code></div>
+            </div>
+
+            <div class="file-actions">
+              <a class="btn btn-secondary btn-sm" id="dl-preview-macos" href="/downloads/Tuner.dmg" hidden>Download</a>
+              <button class="btn btn-danger btn-sm" id="del-macos" hidden>Delete File</button>
+            </div>
+
+            <form class="form-grid" data-release-form="macos">
+              <div class="field">
+                <label>Version</label>
+                <input name="version" required />
+              </div>
+              <div class="field">
+                <label>Build</label>
+                <input name="build" />
+              </div>
+              <div class="field">
+                <label>Architecture</label>
+                <input name="arch" />
+              </div>
+              <div class="field">
+                <label>Min OS</label>
+                <input name="minOs" />
+              </div>
+              <div class="field full">
+                <label>Card Subtitle</label>
+                <input name="subtitle" />
+              </div>
+              <div class="field full">
+                <label>Fallback / CI URL (optional)</label>
+                <input name="externalFallbackUrl" type="url" placeholder="https://github.com/..." />
+              </div>
+              <div class="field full">
+                <label>Highlights (one per line)</label>
+                <textarea name="notes" rows="4"></textarea>
+              </div>
+              <div class="field full toggle-row">
+                <label class="switch">
+                  <input type="checkbox" name="published" />
+                  <span>Published on public site</span>
+                </label>
+                <button type="submit" class="btn btn-primary btn-sm">Save Release</button>
+              </div>
+            </form>
+          </article>
+
+          <!-- Android TV -->
+          <article class="card" id="admin-card-androidTv">
+            <div class="card-head">
+              <div>
+                <h3>Android TV Installer</h3>
+                <p class="muted small">Accepts <code>.apk</code></p>
+              </div>
+              <span class="status-badge" id="badge-androidTv">Draft</span>
+            </div>
+
+            <div class="dropzone" data-platform="androidTv">
+              <input type="file" accept=".apk" id="file-androidTv" hidden />
+              <div class="dz-text">
+                <strong>Drop Tuner-AndroidTV.apk here</strong>
+                <span>or click to choose a file</span>
+              </div>
+              <div class="progress-wrap" id="progress-wrap-androidTv" hidden>
+                <div class="progress-bar"><span id="progress-bar-androidTv"></span></div>
+                <small id="progress-label-androidTv">0%</small>
+              </div>
+            </div>
+
+            <div class="file-meta" id="meta-androidTv">
+              <div><label>File</label><span id="meta-file-androidTv">None uploaded</span></div>
+              <div><label>Size</label><span id="meta-size-androidTv">—</span></div>
+              <div><label>SHA-256</label><code id="meta-sha-androidTv">—</code></div>
+            </div>
+
+            <div class="file-actions">
+              <a class="btn btn-secondary btn-sm" id="dl-preview-androidTv" href="/downloads/Tuner-AndroidTV.apk" hidden>Download</a>
+              <button class="btn btn-danger btn-sm" id="del-androidTv" hidden>Delete File</button>
+            </div>
+
+            <form class="form-grid" data-release-form="androidTv">
+              <div class="field">
+                <label>Version</label>
+                <input name="version" required />
+              </div>
+              <div class="field">
+                <label>Build</label>
+                <input name="build" />
+              </div>
+              <div class="field">
+                <label>ABI / Arch</label>
+                <input name="arch" />
+              </div>
+              <div class="field">
+                <label>Min OS</label>
+                <input name="minOs" />
+              </div>
+              <div class="field full">
+                <label>Card Subtitle</label>
+                <input name="subtitle" />
+              </div>
+              <div class="field full">
+                <label>Fallback / Store URL (optional)</label>
+                <input name="externalFallbackUrl" type="url" placeholder="https://..." />
+              </div>
+              <div class="field full">
+                <label>Highlights (one per line)</label>
+                <textarea name="notes" rows="4"></textarea>
+              </div>
+              <div class="field full toggle-row">
+                <label class="switch">
+                  <input type="checkbox" name="published" />
+                  <span>Published on public site</span>
+                </label>
+                <button type="submit" class="btn btn-primary btn-sm">Save Release</button>
+              </div>
+            </form>
+          </article>
+        </div>
+      </section>
+
+      <!-- Tab: App Store Button -->
+      <section class="tab-panel" data-panel="appstore">
+        <div class="panel-head">
+          <h2>App Store Button</h2>
+          <p class="muted">When published, a prominent App Store button appears on the landing page hero and downloads section to take users straight to your listing.</p>
+        </div>
+
+        <form class="card single-card" id="appstore-form">
+          <div class="field toggle-row">
+            <label class="switch">
+              <input type="checkbox" id="as-enabled" />
+              <span>Publish App Store button on website</span>
+            </label>
+          </div>
+
+          <div class="field">
+            <label for="as-label">Button Label</label>
+            <input id="as-label" placeholder="Get it on the App Store" />
+          </div>
+
+          <div class="field">
+            <label for="as-url">App Store URL</label>
+            <input id="as-url" type="url" placeholder="https://apps.apple.com/app/tuner/id0000000000" />
+          </div>
+
+          <div class="field">
+            <label for="as-note">Helper Note (optional)</label>
+            <input id="as-note" placeholder="Available now on the App Store" />
+          </div>
+
+          <div class="preview-box">
+            <span class="muted small">Live Button Preview</span>
+            <a class="store-preview-btn" id="as-preview-btn" href="#" onclick="return false;">
+              <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+                <path fill="currentColor" d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M15.97 6.33c.64-.78 1.08-1.86.96-2.94-.93.04-2.05.62-2.71 1.4-.59.68-1.11 1.79-.97 2.84 1.04.08 2.09-.52 2.72-1.3z"/>
+              </svg>
+              <span id="as-preview-label">Get it on the App Store</span>
+            </a>
+          </div>
+
+          <div class="card-footer-actions">
+            <button type="submit" class="btn btn-primary">Save App Store Settings</button>
+          </div>
+        </form>
+      </section>
+
+      <!-- Tab: Site Content -->
+      <section class="tab-panel" data-panel="content">
+        <div class="panel-head">
+          <h2>Site Content (CMS)</h2>
+          <p class="muted">Edit the public landing page copy stored in SQLite. Changes go live immediately.</p>
+        </div>
+
+        <form class="card single-card" id="content-form">
+          <div class="form-grid">
+            <div class="field">
+              <label for="c-name">App Name</label>
+              <input id="c-name" required />
+            </div>
+            <div class="field">
+              <label for="c-version">Display Version</label>
+              <input id="c-version" required />
+            </div>
+            <div class="field full">
+              <label for="c-eyebrow">Hero Eyebrow Pill</label>
+              <input id="c-eyebrow" />
+            </div>
+            <div class="field full">
+              <label for="c-subtitle">Hero Subtitle</label>
+              <textarea id="c-subtitle" rows="3"></textarea>
+            </div>
+            <div class="field full">
+              <label for="c-disclaimer">Footer Disclaimer</label>
+              <input id="c-disclaimer" />
+            </div>
+            <div class="field">
+              <label for="c-repo">GitHub Repo URL</label>
+              <input id="c-repo" type="url" />
+            </div>
+            <div class="field">
+              <label for="c-actions">GitHub Actions URL</label>
+              <input id="c-actions" type="url" />
+            </div>
+          </div>
+
+          <div class="card-footer-actions">
+            <button type="submit" class="btn btn-primary">Save Content</button>
+          </div>
+        </form>
+      </section>
+
+      <!-- Tab: Security & Passkeys -->
+      <section class="tab-panel" data-panel="security">
+        <div class="panel-head">
+          <h2>Security &amp; Passkeys</h2>
+          <p class="muted">Password credentials are loaded exclusively from <code>ADMIN_USER</code> and <code>ADMIN_PASSWORD</code> environment variables. Register WebAuthn passkeys below for fast passwordless sign-in.</p>
+        </div>
+
+        <div class="card single-card">
+          <div class="env-info-row">
+            <div>
+              <span class="muted small">Environment Admin Account</span>
+              <strong id="env-user-display">admin</strong>
+            </div>
+            <span class="pill">Managed via ENV</span>
+          </div>
+
+          <form class="passkey-add-form" id="passkey-register-form">
+            <div class="field" style="flex:1">
+              <label for="pk-label">Passkey Label</label>
+              <input id="pk-label" placeholder="MacBook Touch ID / iPhone / 1Password" required />
+            </div>
+            <button type="submit" class="btn btn-primary">Register Passkey</button>
+          </form>
+
+          <p class="muted small" id="passkey-support-note" hidden>
+            WebAuthn passkeys require HTTPS (or <code>localhost</code>) in a modern browser.
+          </p>
+
+          <div class="passkey-list" id="passkey-list"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div class="toast" id="toast" hidden></div>
+  <script src="/admin.js"></script>
+</body>
+</html>

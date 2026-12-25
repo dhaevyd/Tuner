@@ -1,0 +1,48 @@
+{
+  "appName": "Tuner",
+  "tagline": "Native Xtream IPTV for macOS & Android TV",
+  "version": "1.0.0",
+  "updatedAt": "2026-12-25",
+  "repoUrl": "https://github.com/dhaevyd/Tuner",
+  "actionsUrl": "https://github.com/dhaevyd/Tuner/actions/runs/51410289539",
+  "platforms": {
+    "macos": {
+      "label": "macOS",
+      "subtitle": "Intel (x86_64) · macOS 14 Sonoma or later",
+      "fileName": "Tuner.dmg",
+      "downloadPath": "/downloads/Tuner.dmg",
+      "externalFallbackUrl": "https://github.com/dhaevyd/Tuner/actions/runs/51410289539",
+      "version": "1.0.0",
+      "build": "7d4518a",
+      "arch": "x86_64",
+      "minOs": "macOS 14.0+",
+      "expectedSize": "~46 MB",
+      "sha256": null,
+      "notes": [
+        "Embedded VLCKit 4.0 + native AVPlayer dual playback engine",
+        "Smart Xtream URL & Jellyfin-style route fallback",
+        "Live Short EPG, XMLTV guide & Timeshift catch-up",
+        "macOS Keychain storage for account credentials"
+      ]
+    },
+    "androidTv": {
+      "label": "Android TV",
+      "subtitle": "Google TV & Fire TV · Android 8.0 or later",
+      "fileName": "Tuner-AndroidTV.apk",
+      "downloadPath": "/downloads/Tuner-AndroidTV.apk",
+      "externalFallbackUrl": null,
+      "version": "1.0.0-beta",
+      "build": "preview",
+      "arch": "arm64-v8a / armeabi-v7a",
+      "minOs": "Android TV 8.0+",
+      "expectedSize": "TBD",
+      "sha256": null,
+      "notes": [
+        "Designed for 10-foot TV UI & D-pad remote navigation",
+        "Xtream Codes live channels, movies & series library",
+        "Quick channel zapping & EPG timeline overlay",
+        "Sideload-ready APK for Android TV, Google TV & Fire OS"
+      ]
+    }
+  }
+}

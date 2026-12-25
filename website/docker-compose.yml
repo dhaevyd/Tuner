@@ -1,0 +1,18 @@
+services:
+  tuner-web:
+    build: .
+    container_name: tuner-website
+    ports:
+      - "4545:4545"
+    environment:
+      - HOST=0.0.0.0
+      - PORT=4545
+      - DATA_DIR=/app/data
+      - DOWNLOADS_DIR=/app/downloads
+      # Required: admin credentials are loaded strictly from the environment
+      - ADMIN_USER=${ADMIN_USER:-admin}
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in .env or environment}
+    volumes:
+      - ./data:/app/data
+      - ./downloads:/app/downloads
+    restart: unless-stopped

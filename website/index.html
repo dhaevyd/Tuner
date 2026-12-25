@@ -1,0 +1,769 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Tuner — Xtream IPTV for macOS &amp; Android TV</title>
+  <meta name="description" content="Download Tuner for macOS (.dmg) and Android TV (.apk). A fast, clean Xtream Codes IPTV player with embedded VLCKit 4.0, live EPG, movies, series, and catch-up." />
+  <meta name="theme-color" content="#070a12" />
+  <link rel="icon" type="image/png" href="/assets/app-icon.png" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="ambient-bg" aria-hidden="true">
+    <div class="ambient-orb orb-1"></div>
+    <div class="ambient-orb orb-2"></div>
+    <div class="signal-rings"></div>
+  </div>
+
+  <!-- Navbar -->
+  <header class="site-header" id="top">
+    <div class="container nav-inner">
+      <a class="brand" href="#top" aria-label="Tuner Home">
+        <img src="/assets/app-icon.png" alt="Tuner icon" class="brand-icon" />
+        <span class="brand-name">Tuner</span>
+        <span class="brand-version" id="nav-version">v1.0.0</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary navigation">
+        <a href="#downloads">Downloads</a>
+        <a href="#features">Features</a>
+        <a href="#install">Install Guide</a>
+        <a href="#shortcuts">Shortcuts</a>
+        <a href="#faq">FAQ</a>
+      </nav>
+
+      <div class="nav-actions">
+        <a href="#downloads" class="btn btn-primary btn-sm">Download</a>
+        <button class="mobile-menu-btn" id="mobile-menu-btn" aria-label="Toggle menu" aria-expanded="false">
+          <span></span>
+          <span></span>
+        </button>
+      </div>
+    </div>
+
+    <div class="mobile-nav" id="mobile-nav" hidden>
+      <a href="#downloads">Downloads</a>
+      <a href="#features">Features</a>
+      <a href="#install">Install Guide</a>
+      <a href="#shortcuts">Shortcuts</a>
+      <a href="#faq">FAQ</a>
+    </div>
+  </header>
+
+  <main>
+    <!-- Hero -->
+    <section class="hero">
+      <div class="container">
+        <div class="hero-copy">
+          <div class="eyebrow">
+            <span class="eyebrow-dot"></span>
+            <span id="hero-eyebrow">v1.0.0 · macOS &amp; Android TV</span>
+          </div>
+
+          <h1 class="hero-title">
+            Your Xtream IPTV,<br />
+            built for <span class="text-gradient">Mac &amp; the big screen.</span>
+          </h1>
+
+          <p class="hero-subtitle" id="hero-subtitle">
+            A clean, fast IPTV player designed around Xtream Codes. Embedded <strong>VLCKit 4.0</strong> and native <strong>AVPlayer</strong> on macOS, paired with a D-pad-ready leanback experience on Android TV.
+          </p>
+
+          <div class="hero-ctas">
+            <button class="btn btn-primary btn-lg download-trigger" data-platform="macos" id="hero-mac-btn">
+              <svg viewBox="0 0 24 24" class="btn-icon" aria-hidden="true">
+                <path fill="currentColor" d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M15.97 6.33c.64-.78 1.08-1.86.96-2.94-.93.04-2.05.62-2.71 1.4-.59.68-1.11 1.79-.97 2.84 1.04.08 2.09-.52 2.72-1.3z"/>
+              </svg>
+              <span>Download for macOS</span>
+              <span class="btn-ext">.dmg</span>
+            </button>
+
+            <button class="btn btn-secondary btn-lg download-trigger" data-platform="androidTv" id="hero-atv-btn">
+              <svg viewBox="0 0 24 24" class="btn-icon" aria-hidden="true">
+                <path fill="currentColor" d="M21 3H3c-1.1 0-2 .9-2 2v12a2 2 0 0 0 2 2h5v2h8v-2h5c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm0 14H3V5h18v12z"/>
+                <path fill="currentColor" d="M9.5 8.5v5l4.5-2.5z"/>
+              </svg>
+              <span>Download for Android TV</span>
+              <span class="btn-ext">.apk</span>
+            </button>
+
+            <a class="btn btn-store btn-lg" id="hero-appstore-btn" href="#" target="_blank" rel="noopener noreferrer" hidden>
+              <svg viewBox="0 0 24 24" class="btn-icon" aria-hidden="true">
+                <path fill="currentColor" d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M15.97 6.33c.64-.78 1.08-1.86.96-2.94-.93.04-2.05.62-2.71 1.4-.59.68-1.11 1.79-.97 2.84 1.04.08 2.09-.52 2.72-1.3z"/>
+              </svg>
+              <span id="hero-appstore-label">Get it on the App Store</span>
+            </a>
+          </div>
+
+          <p class="hero-meta">
+            <span>macOS 14 Sonoma+ (Intel x86_64)</span>
+            <span class="dot-sep">·</span>
+            <span>Android TV 8.0+ / Google TV / Fire TV</span>
+            <span class="dot-sep">·</span>
+            <span>Bring your own Xtream account</span>
+          </p>
+        </div>
+
+        <!-- Interactive App Showcase -->
+        <div class="showcase-wrap">
+          <div class="showcase-tabs" role="tablist" aria-label="App preview views">
+            <button class="showcase-tab is-active" role="tab" aria-selected="true" data-preview="live">Live TV</button>
+            <button class="showcase-tab" role="tab" aria-selected="false" data-preview="epg">TV Guide</button>
+            <button class="showcase-tab" role="tab" aria-selected="false" data-preview="vod">Movies &amp; Series</button>
+          </div>
+
+          <div class="showcase-stage">
+            <div class="mac-window-viewport" id="mac-window-viewport">
+              <!-- macOS Window Mockup (matches real Tuner SwiftUI layout) -->
+              <div class="mac-window" id="mac-window" aria-label="Tuner macOS interface preview">
+              <div class="mac-titlebar">
+                <div class="mac-tb-left">
+                  <div class="traffic-lights" aria-hidden="true">
+                    <span class="tl red"></span>
+                    <span class="tl yellow"></span>
+                    <span class="tl green"></span>
+                  </div>
+                  <span class="mac-window-title">Tuner</span>
+                </div>
+                <div class="mac-tb-right">
+                  <div class="mac-search" aria-hidden="true">
+                    <span>⌕</span> Search channels…
+                  </div>
+                  <span class="mac-tb-icon" title="Refresh">↻</span>
+                  <span class="mac-tb-icon" title="Add Account">＋</span>
+                </div>
+              </div>
+
+              <div class="mac-body">
+                <aside class="mac-sidebar" aria-hidden="true">
+                  <div class="sb-section">Browse</div>
+                  <div class="sb-item is-active" data-sb="live"><span>▣</span> Live TV <em class="sb-count">418</em></div>
+                  <div class="sb-item" data-sb="epg"><span>◷</span> TV Guide <em class="sb-count">312</em></div>
+                  <div class="sb-item" data-sb="vod"><span>▤</span> Movies <em class="sb-count">2.4k</em></div>
+                  <div class="sb-item" data-sb="vod"><span>▥</span> Series <em class="sb-count">640</em></div>
+
+                  <div class="sb-section">Library</div>
+                  <div class="sb-item"><span>★</span> Favorites <em class="sb-count">14</em></div>
+                  <div class="sb-item"><span>↺</span> Recents <em class="sb-count">8</em></div>
+
+                  <div class="sb-section">Live Categories</div>
+                  <div class="sb-item is-cat-selected">All Channels <em class="sb-count">418</em></div>
+                  <div class="sb-item">Sports HD <em class="sb-count">86</em></div>
+                  <div class="sb-item">Cinema <em class="sb-count">54</em></div>
+                  <div class="sb-item">News 24 <em class="sb-count">42</em></div>
+
+                  <div class="sb-section">Manage</div>
+                  <div class="sb-item"><span>⇄</span> Accounts <em class="sb-count">2</em></div>
+                  <div class="sb-item"><span>⚙</span> Settings</div>
+
+                  <div class="sb-footer">
+                    <span class="status-dot"></span>
+                    <div>
+                      <strong>Primary Xtream</strong>
+                      <small>Active · 1 / 2 conns</small>
+                    </div>
+                  </div>
+                </aside>
+
+                <div class="mac-content">
+                  <!-- Live TV View (HSplitView: Channel List + Player & Schedule Drawer) -->
+                  <div class="preview-panel is-active" data-panel="live">
+                    <div class="live-grid">
+                      <div class="channel-pane">
+                        <div class="ch-pane-head">
+                          <strong>All Channels</strong>
+                          <div class="ch-head-right">
+                            <span class="ch-star-filter">☆</span>
+                            <span class="ch-count">418</span>
+                          </div>
+                        </div>
+
+                        <div class="channel-list">
+                          <div class="ch-row is-selected">
+                            <span class="ch-num">101</span>
+                            <div class="ch-logo c1">PS</div>
+                            <div class="ch-info">
+                              <strong>Premier Sports HD <i class="ch-catch">↺</i></strong>
+                              <span>Matchday Studio</span>
+                              <div class="ch-prog"><i style="width:64%"></i></div>
+                            </div>
+                            <span class="ch-star is-fav">★</span>
+                          </div>
+
+                          <div class="ch-row">
+                            <span class="ch-num">102</span>
+                            <div class="ch-logo c2">CS</div>
+                            <div class="ch-info">
+                              <strong>Cinema Showcase</strong>
+                              <span>The Night Harbor</span>
+                              <div class="ch-prog"><i style="width:38%"></i></div>
+                            </div>
+                            <span class="ch-star">☆</span>
+                          </div>
+
+                          <div class="ch-row">
+                            <span class="ch-num">103</span>
+                            <div class="ch-logo c3">WN</div>
+                            <div class="ch-info">
+                              <strong>World News 24 <i class="ch-catch">↺</i></strong>
+                              <span>Evening Briefing</span>
+                              <div class="ch-prog"><i style="width:82%"></i></div>
+                            </div>
+                            <span class="ch-star is-fav">★</span>
+                          </div>
+
+                          <div class="ch-row">
+                            <span class="ch-num">104</span>
+                            <div class="ch-logo c4">HD</div>
+                            <div class="ch-info">
+                              <strong>Horizon Docs 4K</strong>
+                              <span>Deep Ocean Wonders</span>
+                              <div class="ch-prog"><i style="width:21%"></i></div>
+                            </div>
+                            <span class="ch-star">☆</span>
+                          </div>
+
+                          <div class="ch-row">
+                            <span class="ch-num">105</span>
+                            <div class="ch-logo c5">AT</div>
+                            <div class="ch-info">
+                              <strong>Arena Tennis</strong>
+                              <span>Quarterfinal Highlights</span>
+                              <div class="ch-prog"><i style="width:55%"></i></div>
+                            </div>
+                            <span class="ch-star">☆</span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div class="player-and-drawer">
+                        <div class="player-stage">
+                          <div class="player-screen">
+                            <div class="player-top-badges">
+                              <div class="pt-left">
+                                <span class="badge-live"><span class="pulse-dot"></span> LIVE</span>
+                                <span class="badge-codec">VLCKit · 1080p HEVC</span>
+                              </div>
+                              <div class="pt-controls" aria-hidden="true">
+                                <span>ⓘ</span>
+                                <span>⧉</span>
+                                <span>↗</span>
+                                <span>⤢</span>
+                              </div>
+                            </div>
+
+                            <div class="player-center-mark">
+                              <img src="/assets/app-icon.png" alt="" class="player-watermark" />
+                            </div>
+
+                            <div class="player-hud">
+                              <div class="hud-left">
+                                <span class="hud-play">❚❚</span>
+                                <div class="hud-meta">
+                                  <strong>Premier Sports HD</strong>
+                                  <span>Matchday Studio · 18:00 – 20:00</span>
+                                </div>
+                              </div>
+                              <div class="hud-vol" aria-hidden="true">
+                                <span>🔊</span>
+                                <div class="hud-vol-bar"><i style="width:74%"></i></div>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div class="schedule-drawer">
+                          <div class="sd-head">
+                            <div class="sd-ch">
+                              <span class="ch-logo c1 sm">PS</span>
+                              <div>
+                                <strong>Premier Sports HD</strong>
+                                <small>Sports HD</small>
+                              </div>
+                            </div>
+                            <span class="sd-catchup">↺ 7d Catch-up</span>
+                          </div>
+                          <div class="sd-cards">
+                            <div class="sd-card">
+                              <span class="sd-tag catch">CATCH-UP</span>
+                              <strong>Pre-Game Analysis</strong>
+                              <small>17:00 – 18:00</small>
+                            </div>
+                            <div class="sd-card is-live">
+                              <span class="sd-tag live">ON NOW</span>
+                              <strong>Matchday Studio</strong>
+                              <small>18:00 – 20:00</small>
+                            </div>
+                            <div class="sd-card">
+                              <span class="sd-tag next">UP NEXT</span>
+                              <strong>Live: Quarterfinal</strong>
+                              <small>20:00 – 22:00</small>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- EPG View -->
+                  <div class="preview-panel" data-panel="epg">
+                    <div class="epg-grid">
+                      <div class="epg-row epg-header">
+                        <div class="epg-ch">Channel</div>
+                        <div class="epg-slots">
+                          <span>18:00</span>
+                          <span>19:00</span>
+                          <span>20:00</span>
+                          <span>21:00</span>
+                        </div>
+                      </div>
+                      <div class="epg-row">
+                        <div class="epg-ch"><span class="ch-logo c1 sm">1</span> Sports HD</div>
+                        <div class="epg-slots">
+                          <div class="epg-prog is-now" style="grid-column: span 2">Matchday Studio</div>
+                          <div class="epg-prog" style="grid-column: span 2">Live: Quarterfinal</div>
+                        </div>
+                      </div>
+                      <div class="epg-row">
+                        <div class="epg-ch"><span class="ch-logo c2 sm">2</span> Cinema</div>
+                        <div class="epg-slots">
+                          <div class="epg-prog is-now" style="grid-column: span 3">The Night Harbor (2024)</div>
+                          <div class="epg-prog" style="grid-column: span 1">Behind Scenes</div>
+                        </div>
+                      </div>
+                      <div class="epg-row">
+                        <div class="epg-ch"><span class="ch-logo c3 sm">3</span> News 24</div>
+                        <div class="epg-slots">
+                          <div class="epg-prog" style="grid-column: span 1">World Desk</div>
+                          <div class="epg-prog is-now" style="grid-column: span 1">Briefing</div>
+                          <div class="epg-prog" style="grid-column: span 2">Global Focus</div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- VOD View -->
+                  <div class="preview-panel" data-panel="vod">
+                    <div class="vod-grid">
+                      <div class="vod-card">
+                        <div class="vod-poster p1"><span>4K HDR</span></div>
+                        <strong>Coastal Drift</strong>
+                        <small>2025 · Action · 2h 04m</small>
+                      </div>
+                      <div class="vod-card">
+                        <div class="vod-poster p2"><span>Series</span></div>
+                        <strong>Signal Zero</strong>
+                        <small>S02 · 8 Episodes</small>
+                      </div>
+                      <div class="vod-card">
+                        <div class="vod-poster p3"><span>FHD</span></div>
+                        <strong>Northern Line</strong>
+                        <small>2024 · Thriller · 1h 52m</small>
+                      </div>
+                      <div class="vod-card">
+                        <div class="vod-poster p4"><span>Resume</span></div>
+                        <strong>Orbit Seven</strong>
+                        <small>2023 · Sci-Fi · 42m left</small>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              </div>
+            </div>
+
+            <!-- Compact Android TV Badge Card -->
+            <div class="tv-preview-card" aria-label="Android TV leanback preview">
+              <div class="tv-screen">
+                <div class="tv-top">
+                  <span class="tv-brand">
+                    <img src="/assets/app-icon.png" alt="" />
+                    Tuner TV
+                  </span>
+                  <span class="tv-pill">D-pad Ready</span>
+                </div>
+                <div class="tv-rails">
+                  <div class="tv-tile is-focused">
+                    <span>Live</span>
+                    <strong>Sports HD</strong>
+                  </div>
+                  <div class="tv-tile">
+                    <span>EPG</span>
+                    <strong>Guide</strong>
+                  </div>
+                  <div class="tv-tile">
+                    <span>VOD</span>
+                    <strong>Movies</strong>
+                  </div>
+                </div>
+              </div>
+              <div class="tv-stand"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Downloads Section -->
+    <section class="section" id="downloads">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-kicker">Official Releases</span>
+          <h2 class="section-title">Download Tuner</h2>
+          <p class="section-subtitle">
+            Direct installer packages hosted right here. Drop updated <code>.dmg</code> or <code>.apk</code> files into <code>website/downloads/</code> and this page updates sizes and SHA-256 checksums automatically.
+          </p>
+        </div>
+
+        <div class="download-grid">
+          <!-- macOS Card -->
+          <article class="dl-card" id="card-macos">
+            <div class="dl-card-head">
+              <div class="dl-platform-icon">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path fill="currentColor" d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M15.97 6.33c.64-.78 1.08-1.86.96-2.94-.93.04-2.05.62-2.71 1.4-.59.68-1.11 1.79-.97 2.84 1.04.08 2.09-.52 2.72-1.3z"/>
+                </svg>
+              </div>
+              <div>
+                <h3>Tuner for macOS</h3>
+                <p class="dl-subtitle" id="macos-subtitle">Intel (x86_64) · macOS 14 Sonoma or later</p>
+              </div>
+              <span class="status-badge" id="macos-status">Checking…</span>
+            </div>
+
+            <div class="dl-specs">
+              <div><label>Version</label><span id="macos-version">1.0.0</span></div>
+              <div><label>Package</label><span id="macos-file">Tuner.dmg</span></div>
+              <div><label>Size</label><span id="macos-size">~46 MB</span></div>
+              <div><label>Arch</label><span id="macos-arch">x86_64</span></div>
+            </div>
+
+            <ul class="dl-notes" id="macos-notes">
+              <li>Embedded VLCKit 4.0 + native AVPlayer dual playback engine</li>
+              <li>Smart Xtream URL &amp; Jellyfin-style route fallback</li>
+              <li>Live Short EPG, XMLTV guide &amp; Timeshift catch-up</li>
+              <li>macOS Keychain storage for account credentials</li>
+            </ul>
+
+            <div class="dl-checksum">
+              <span class="checksum-label">SHA-256</span>
+              <code id="macos-sha">Not uploaded yet</code>
+              <button class="copy-chip" data-copy-target="macos-sha" title="Copy SHA-256 checksum">Copy</button>
+            </div>
+
+            <div class="dl-actions">
+              <button class="btn btn-primary btn-block download-trigger" data-platform="macos">
+                Download Tuner.dmg
+              </button>
+              <a class="btn btn-ghost btn-sm" id="macos-ci-link" href="https://github.com/dhaevyd/Tuner/actions/runs/51410289539" target="_blank" rel="noopener noreferrer">
+                View latest CI build ↗
+              </a>
+            </div>
+          </article>
+
+          <!-- Android TV Card -->
+          <article class="dl-card" id="card-androidTv">
+            <div class="dl-card-head">
+              <div class="dl-platform-icon tv">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path fill="currentColor" d="M21 3H3c-1.1 0-2 .9-2 2v12a2 2 0 0 0 2 2h5v2h8v-2h5c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm0 14H3V5h18v12z"/>
+                  <path fill="currentColor" d="M9.5 8.5v5l4.5-2.5z"/>
+                </svg>
+              </div>
+              <div>
+                <h3>Tuner for Android TV</h3>
+                <p class="dl-subtitle" id="androidTv-subtitle">Google TV &amp; Fire TV · Android 8.0 or later</p>
+              </div>
+              <span class="status-badge" id="androidTv-status">Checking…</span>
+            </div>
+
+            <div class="dl-specs">
+              <div><label>Version</label><span id="androidTv-version">1.0.0-beta</span></div>
+              <div><label>Package</label><span id="androidTv-file">Tuner-AndroidTV.apk</span></div>
+              <div><label>Size</label><span id="androidTv-size">TBD</span></div>
+              <div><label>ABI</label><span id="androidTv-arch">arm64-v8a / v7a</span></div>
+            </div>
+
+            <ul class="dl-notes" id="androidTv-notes">
+              <li>Designed for 10-foot TV UI &amp; D-pad remote navigation</li>
+              <li>Xtream Codes live channels, movies &amp; series library</li>
+              <li>Quick channel zapping &amp; EPG timeline overlay</li>
+              <li>Sideload-ready APK for Android TV, Google TV &amp; Fire OS</li>
+            </ul>
+
+            <div class="dl-checksum">
+              <span class="checksum-label">SHA-256</span>
+              <code id="androidTv-sha">Not uploaded yet</code>
+              <button class="copy-chip" data-copy-target="androidTv-sha" title="Copy SHA-256 checksum">Copy</button>
+            </div>
+
+            <div class="dl-actions">
+              <button class="btn btn-primary btn-block download-trigger" data-platform="androidTv">
+                Download Tuner-AndroidTV.apk
+              </button>
+              <button class="btn btn-ghost btn-sm" id="copy-apk-url">
+                Copy direct APK URL
+              </button>
+            </div>
+          </article>
+        </div>
+        <div class="appstore-banner" id="downloads-appstore-banner" hidden>
+          <div>
+            <strong id="downloads-appstore-note">Available now on the App Store</strong>
+            <span>Prefer automatic updates? Open Tuner directly in the App Store.</span>
+          </div>
+          <a class="btn btn-store" id="downloads-appstore-btn" href="#" target="_blank" rel="noopener noreferrer">
+            <svg viewBox="0 0 24 24" class="btn-icon" aria-hidden="true">
+              <path fill="currentColor" d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M15.97 6.33c.64-.78 1.08-1.86.96-2.94-.93.04-2.05.62-2.71 1.4-.59.68-1.11 1.79-.97 2.84 1.04.08 2.09-.52 2.72-1.3z"/>
+            </svg>
+            <span id="downloads-appstore-label">Get it on the App Store</span>
+          </a>
+        </div>
+      </div>
+    </section>
+
+    <!-- Features Section -->
+    <section class="section section-muted" id="features">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-kicker">Why Tuner</span>
+          <h2 class="section-title">Everything an Xtream player should do</h2>
+          <p class="section-subtitle">
+            Built from scratch without ads, trackers, or bloated menus. Just your servers, your guide, and instant playback.
+          </p>
+        </div>
+
+        <div class="features-grid">
+          <div class="feature-card">
+            <div class="feature-icon">
+              <svg viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M5 12h14M13 5l7 7-7 7"/></svg>
+            </div>
+            <h3>Xtream Codes First</h3>
+            <p>Full support for Live TV, Movies, Series with seasons &amp; episodes, Short EPG, XMLTV schedules, and Timeshift catch-up.</p>
+          </div>
+
+          <div class="feature-card">
+            <div class="feature-icon">
+              <svg viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M4 5h16v11H4zM8 20h8M10 9l4 2.5L10 14z"/></svg>
+            </div>
+            <h3>Dual Playback Engine</h3>
+            <p>Embedded VLCKit 4.0 plays raw <code>.ts</code>, <code>.mkv</code>, HEVC, AC-3, and DTS out of the box—or switch to native AVPlayer anytime.</p>
+          </div>
+
+          <div class="feature-card">
+            <div class="feature-icon">
+              <svg viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M3 6h18M3 12h12M3 18h8M17 14l4 4m0-4l-4 4"/></svg>
+            </div>
+            <h3>Smart URL Fallback</h3>
+            <p>Automatically negotiates <code>allowed_output_formats</code>, strips default ports, and tests both standard and no-<code>/live/</code> Xtream routes.</p>
+          </div>
+
+          <div class="feature-card">
+            <div class="feature-icon">
+              <svg viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M4 6h16v12H4zM4 10h16M9 6v12"/></svg>
+            </div>
+            <h3>Live EPG &amp; Catch-Up</h3>
+            <p>Browse now/next program cards, full channel schedules, gzipped XMLTV feeds, and jump back into archived broadcasts.</p>
+          </div>
+
+          <div class="feature-card">
+            <div class="feature-icon">
+              <svg viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M13 4h7v7M4 14h8v6H4zM20 4l-9 9"/></svg>
+            </div>
+            <h3>Floating Mini-Player</h3>
+            <p>Pop any stream into an always-on-top 16:9 picture-in-picture window with <code>⌘P</code> while you work in other apps.</p>
+          </div>
+
+          <div class="feature-card">
+            <div class="feature-icon">
+              <svg viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M7 11V7a5 5 0 0 1 10 0v4M5 11h14v9H5z"/></svg>
+            </div>
+            <h3>Keychain Security</h3>
+            <p>Multi-account credentials stay in macOS Keychain—never saved as plaintext JSON on disk—with instant server switching.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Install Guide -->
+    <section class="section" id="install">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-kicker">Setup</span>
+          <h2 class="section-title">Install in under a minute</h2>
+        </div>
+
+        <div class="install-panel">
+          <div class="install-tabs" role="tablist">
+            <button class="install-tab is-active" role="tab" aria-selected="true" data-install="mac">macOS (.dmg)</button>
+            <button class="install-tab" role="tab" aria-selected="false" data-install="atv">Android TV (.apk)</button>
+          </div>
+
+          <div class="install-body is-active" data-install-panel="mac">
+            <ol class="step-list">
+              <li>
+                <span class="step-num">1</span>
+                <div>
+                  <h4>Download &amp; mount the DMG</h4>
+                  <p>Open <code>Tuner.dmg</code> and drag <strong>Tuner.app</strong> into your <strong>Applications</strong> folder.</p>
+                </div>
+              </li>
+              <li>
+                <span class="step-num">2</span>
+                <div>
+                  <h4>Clear macOS Gatekeeper quarantine (first launch)</h4>
+                  <p>Because builds are ad-hoc signed, right-click → <strong>Open</strong>, or run this once in Terminal:</p>
+                  <div class="code-box">
+                    <code id="cmd-xattr">xattr -dr com.apple.quarantine /Applications/Tuner.app</code>
+                    <button class="copy-chip" data-copy-target="cmd-xattr">Copy</button>
+                  </div>
+                </div>
+              </li>
+              <li>
+                <span class="step-num">3</span>
+                <div>
+                  <h4>Add your Xtream Codes account</h4>
+                  <p>Press <code>⌘N</code>, enter your server URL, username, and password, and hit <strong>Test &amp; Save</strong>. Passwords are stored securely in macOS Keychain.</p>
+                </div>
+              </li>
+            </ol>
+          </div>
+
+          <div class="install-body" data-install-panel="atv">
+            <ol class="step-list">
+              <li>
+                <span class="step-num">1</span>
+                <div>
+                  <h4>Enable unknown app installation</h4>
+                  <p>On your TV, go to <strong>Settings → Apps → Security &amp; Restrictions</strong> (or Developer Options) and allow installs from your file manager or Downloader app.</p>
+                </div>
+              </li>
+              <li>
+                <span class="step-num">2</span>
+                <div>
+                  <h4>Transfer or sideload the APK</h4>
+                  <p>Download <code>Tuner-AndroidTV.apk</code> directly in Downloader, send it via <em>Send Files to TV</em>, or install over ADB:</p>
+                  <div class="code-box">
+                    <code id="cmd-adb">adb install -r Tuner-AndroidTV.apk</code>
+                    <button class="copy-chip" data-copy-target="cmd-adb">Copy</button>
+                  </div>
+                </div>
+              </li>
+              <li>
+                <span class="step-num">3</span>
+                <div>
+                  <h4>Sign in with your Xtream server</h4>
+                  <p>Open Tuner TV, add your server URL and login credentials using the on-screen keyboard, and start browsing with your remote.</p>
+                </div>
+              </li>
+            </ol>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Shortcuts -->
+    <section class="section section-muted" id="shortcuts">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-kicker">macOS Controls</span>
+          <h2 class="section-title">Keyboard shortcuts</h2>
+        </div>
+
+        <div class="shortcuts-grid">
+          <div class="sc-item"><span>Play / Pause</span><kbd>Space</kbd></div>
+          <div class="sc-item"><span>Mute / Unmute</span><kbd>M</kbd></div>
+          <div class="sc-item"><span>Fullscreen</span><kbd>F</kbd></div>
+          <div class="sc-item"><span>Prev / Next Channel</span><span><kbd>↑</kbd> <kbd>↓</kbd></span></div>
+          <div class="sc-item"><span>Seek ±10s (VOD)</span><span><kbd>←</kbd> <kbd>→</kbd></span></div>
+          <div class="sc-item"><span>Floating Mini-Player</span><kbd>⌘P</kbd></div>
+          <div class="sc-item"><span>Refresh Account</span><kbd>⌘R</kbd></div>
+          <div class="sc-item"><span>Add Xtream Account</span><kbd>⌘N</kbd></div>
+          <div class="sc-item"><span>Cycle Aspect Ratio</span><kbd>⇧⌘A</kbd></div>
+          <div class="sc-item"><span>Open in External Player</span><kbd>⇧⌘O</kbd></div>
+          <div class="sc-item"><span>Switch Section</span><span><kbd>⌘1</kbd>–<kbd>⌘6</kbd></span></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- FAQ -->
+    <section class="section" id="faq">
+      <div class="container faq-container">
+        <div class="section-header">
+          <span class="section-kicker">FAQ</span>
+          <h2 class="section-title">Common questions</h2>
+        </div>
+
+        <div class="faq-list">
+          <details class="faq-item" open>
+            <summary>Does Tuner include IPTV channels or subscriptions?</summary>
+            <p>No. Tuner is a standalone media player client. You bring your own Xtream Codes account credentials from a provider you already use.</p>
+          </details>
+
+          <details class="faq-item">
+            <summary>Why does macOS ask for Keychain access after updating?</summary>
+            <p>Tuner stores your Xtream password in macOS Keychain instead of plaintext files. Because builds are ad-hoc signed, each rebuild has a new signature, so macOS may ask once after replacing the app. Click <strong>Always Allow</strong> to save the preference for that build.</p>
+          </details>
+
+          <details class="faq-item">
+            <summary>Should I use VLCKit or AVPlayer on macOS?</summary>
+            <p>Leave it on <strong>VLCKit 4.0</strong> (the default) for maximum compatibility with raw <code>.ts</code>, <code>.mkv</code>, HEVC, and AC-3 streams. You can switch to native <strong>AVPlayer</strong> anytime in Settings or from the player error card, and external handoff to IINA / VLC / mpv is always one click away.</p>
+          </details>
+
+          <details class="faq-item">
+            <summary>How do I publish new .dmg or .apk builds on this website?</summary>
+            <p>Simply place <code>Tuner.dmg</code> and <code>Tuner-AndroidTV.apk</code> inside <code>website/downloads/</code>. When running with the included server, sizes, timestamps, and SHA-256 checksums update automatically on page reload.</p>
+          </details>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Footer -->
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <img src="/assets/app-icon.png" alt="Tuner" class="brand-icon sm" />
+        <div>
+          <strong id="footer-app-name">Tuner</strong>
+          <p id="footer-disclaimer">Tuner does not host, provide, or sell any IPTV streams or playlists.</p>
+        </div>
+      </div>
+      <div class="footer-links">
+        <a href="#downloads">Downloads</a>
+        <a href="#install">Install Guide</a>
+        <a href="/admin">Admin</a>
+        <a id="footer-repo-link" href="https://github.com/dhaevyd/Tuner" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+      </div>
+    </div>
+  </footer>
+
+  <!-- File Not Uploaded Modal -->
+  <div class="modal-backdrop" id="release-modal" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <button class="modal-close" id="modal-close" aria-label="Close modal">×</button>
+      <div class="modal-badge" id="modal-badge">File Pending Upload</div>
+      <h3 id="modal-title">Tuner.dmg is not in downloads/ yet</h3>
+      <p id="modal-message">
+        This download host is wired up and ready. Drop the installer into the path below and refresh to serve it directly from this page:
+      </p>
+      <div class="code-box">
+        <code id="modal-path">website/downloads/Tuner.dmg</code>
+        <button class="copy-chip" data-copy-target="modal-path">Copy</button>
+      </div>
+      <div class="modal-actions">
+        <a class="btn btn-primary" id="modal-fallback-link" href="https://github.com/dhaevyd/Tuner/actions/runs/51410289539" target="_blank" rel="noopener noreferrer">
+          Open GitHub Actions Build ↗
+        </a>
+        <button class="btn btn-secondary" id="modal-dismiss">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
